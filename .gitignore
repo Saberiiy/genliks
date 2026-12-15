@@ -1,0 +1,11 @@
+# Generated configs, credentials and exported profiles
+config.json
+server.json
+settings.json
+**/clients/links.txt
+**/clients/subscription.b64
+**/clients/mihomo.yaml
+/preview/
+
+# Python tests
+__pycache__/

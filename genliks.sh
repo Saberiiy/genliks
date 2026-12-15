@@ -1,0 +1,406 @@
+#!/usr/bin/env bash
+# Independent deployment prototype for a clean Debian/Ubuntu host. No existing configuration is imported.
+set -euo pipefail
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+if [[ ${1:-} == install && ${EUID} == 0 && -d /run/systemd/system ]]; then
+  if ! command -v python3 >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
+    apt-get update
+    DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y python3 ca-certificates
+  fi
+fi
+exec python3 -I - "$@" <<'PYTHON'
+import argparse
+import base64
+import errno
+import fcntl
+import grp
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import platform
+import pwd
+import re
+import secrets
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from urllib.parse import quote, urlencode
+from urllib.request import urlopen
+import uuid
+
+VERSION = '1.14.9'
+RELEASES = {
+    'x86_64': ('amd64', '24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33'),
+    'aarch64': ('arm64', '4b5430e10694163a03abe0781213a4e1d9120394c21b65edcd6337d1b3a0d505'),
+}
+PORTS = {'vless': 443, 'trojan': 8443, 'hysteria2': 443, 'vmess': 2087, 'ss': 8388}
+ROOT = Path('/opt/genliks')
+UNIT = Path('/etc/systemd/system/genliks.service')
+SERVICE = """[Unit]
+Description=Genliks sing-box
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+DynamicUser=yes
+User=genliks
+StateDirectory=genliks
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/genliks
+LoadCredential=server.json:/opt/genliks/private/server.json
+ExecStart=/opt/genliks/sing-box --disable-color -c %d/server.json run
+Restart=on-failure
+RestartSec=10s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def require(ok, msg):
+    if not ok:
+        raise ValueError(msg)
+
+
+def normalize(value):
+    host = value.lower().rstrip('.')
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        labels = host.split('.')
+        require(len(host) <= 253 and len(labels) > 1 and not labels[-1].isdigit()
+                and all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', x) for x in labels),
+                '请填写完整域名或公网 IPv4，勿附加协议、路径或端口。')
+    else:
+        require(ip.version == 4 and ip.is_global and not ip.is_multicast, '此原型仅接受公网 IPv4 或域名。')
+    return host
+
+
+def selection(value):
+    items = value.split(',')
+    require(set(items) <= set(PORTS) and len(items) == len(set(items)), '协议无效或重复。')
+    return [p for p in PORTS if p in items]
+
+
+def new_settings(host, protocols):
+    return {'version': VERSION, 'host': host, 'keys': {
+        p: str(uuid.uuid4()) if p in ('vless', 'vmess') else secrets.token_urlsafe(24)
+        for p in protocols}}
+
+
+def b64(value, url=False):
+    data = value.encode('utf-8')
+    if url:
+        return base64.urlsafe_b64encode(data).decode().rstrip('=')
+    return base64.b64encode(data).decode()
+
+
+def build(settings):
+    """Only the profiles generated here are exportable. A custom inbound is never guessed."""
+    host, keys = settings['host'], settings['keys']
+    require(settings['version'] == VERSION and normalize(host) == host and
+            list(keys) == selection(','.join(keys)), '已保存的设置不属于当前版本。')
+    server = {
+        'log': {'level': 'warn'},
+        'dns': {'servers': [{'type': 'local', 'tag': 'local'}]},
+        'inbounds': [], 'outbounds': [{'type': 'direct', 'tag': 'out'}],
+        'route': {'default_domain_resolver': 'local', 'rules': [
+            {'action': 'resolve'},
+            {'ip_is_private': True, 'action': 'reject'},
+            {'ip_cidr': ['0.0.0.0/8', '100.64.0.0/10', '169.254.0.0/16', '224.0.0.0/4',
+                         'fe80::/10', 'ff00::/8'], 'action': 'reject'}], 'final': 'out'}
+    }
+    if set(keys) - {'ss'}:
+        server['certificate_providers'] = [{
+            'type': 'acme', 'tag': 'shared', 'domain': [host], 'default_server_name': host,
+            'provider': 'letsencrypt', 'data_directory': 'acme', 'disable_tls_alpn_challenge': True}]
+    proxies, links = [], []
+    for p, key in keys.items():
+        port = PORTS[p]
+        name = f'{host}-{p}-{port}'
+        address = f'{host}:{port}'
+        ib = {'type': 'shadowsocks' if p == 'ss' else p, 'tag': p, 'listen': '0.0.0.0', 'listen_port': port}
+        client = {'name': name, 'type': p, 'server': host, 'port': port, 'udp': True}
+        if p == 'ss':
+            method = 'aes-256-gcm'
+            ib.update(method=method, password=key)
+            client.update(cipher=method, password=key)
+            link = 'ss://' + b64(method + ':' + key, url=True) + '@' + address
+        else:
+            ib['tls'] = {'enabled': True, 'server_name': host, 'certificate_provider': 'shared'}
+            if p in ('vless', 'vmess'):
+                ib['users'] = [{'uuid': key}]
+                client.update(uuid=key, network='tcp', tls=True, servername=host)
+                if p == 'vmess':
+                    client.update(alterId=0, cipher='auto')
+                    payload = {'v': '2', 'ps': name, 'add': host, 'port': str(port), 'id': key,
+                               'aid': '0', 'scy': 'auto', 'net': 'tcp', 'type': 'none', 'host': '',
+                               'path': '', 'tls': 'tls', 'sni': host}
+                    link = 'vmess://' + b64(json.dumps(payload, separators=(',', ':')))
+                else:
+                    link = f'vless://{key}@{address}?' + urlencode(
+                        {'encryption': 'none', 'security': 'tls', 'sni': host, 'type': 'tcp'})
+            else:
+                ib['users'] = [{'password': key}]
+                client.update(password=key, sni=host)
+                opts = {'sni': host}
+                if p == 'trojan':
+                    opts.update(security='tls', type='tcp')
+                suffix = '/' if p == 'hysteria2' else ''
+                link = f'{p}://{quote(key, safe="")}@{address}{suffix}?' + urlencode(opts)
+        if p != 'vmess':
+            link += '#' + quote(name, safe='')
+        server['inbounds'].append(ib)
+        proxies.append(client)
+        links.append(link)
+    names = [p['name'] for p in proxies]
+    group = {'name': 'PROXY', 'type': 'select', 'proxies': names}
+    # JSON flow mappings inside YAML keep arbitrary strings quoted.
+    yaml = 'proxies:\n' + ''.join('  - ' + json.dumps(p) + '\n' for p in proxies)
+    yaml += 'proxy-groups:\n  - ' + json.dumps(group) + '\nrules:\n  - "MATCH,PROXY"\n'
+    raw = '\n'.join(links) + '\n'
+    return server, {'links.txt': raw, 'subscription.b64': b64(raw) + '\n', 'mihomo.yaml': yaml}
+
+
+def write_file(path, text):
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as f:
+        try:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(f.name, path)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
+
+
+def stage(directory, settings):
+    directory.mkdir(mode=0o700)
+    server, files = build(settings)
+    for name, doc in [('settings.json', settings), ('server.json', server)]:
+        write_file(directory / name, json.dumps(doc, indent=2) + '\n')
+    return files
+
+
+def export_files(directory, files):
+    dest = directory / 'clients'
+    dest.mkdir(exist_ok=True, mode=0o700)
+    require(not dest.is_symlink(), 'clients 目录不能是符号链接。')
+    for name, data in files.items():
+        write_file(dest / name, data)
+    print('客户端文件（含密钥，请通过 SSH/SFTP 取回）', dest.resolve())
+    print('links.txt  subscription.b64  mihomo.yaml')
+
+
+def endpoints(protocols):
+    if set(protocols) - {'ss'}:
+        yield 80, 'tcp'
+    for p in protocols:
+        if p != 'hysteria2':
+            yield PORTS[p], 'tcp'
+        if p in ('ss', 'hysteria2'):
+            yield PORTS[p], 'udp'
+
+
+def preflight(host, protocols):
+    addresses = {x[4][0] for x in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)}
+    require(len(addresses) == 1, '此原型要求一个直连公网 A 记录，暂不处理多地址或 AAAA。')
+    normalize(addresses.pop())
+    for port, proto in endpoints(protocols):
+        try:
+            with socket.socket(type=socket.SOCK_STREAM if proto == 'tcp' else socket.SOCK_DGRAM) as s:
+                s.bind(('0.0.0.0', port))
+        except OSError as exc:
+            raise ValueError(f'{port}/{proto} 不可用，请检查占用。') from exc
+
+
+def binary(dest, archive):
+    arch, digest = RELEASES[platform.machine()]
+    root = f'sing-box-{VERSION}-linux-{arch}'
+    url = f'https://github.com/SagerNet/sing-box/releases/download/v{VERSION}/{root}.tar.gz'
+    with tempfile.TemporaryFile(dir=dest.parent) as buf:
+        sha = hashlib.sha256()
+        with (archive.open('rb') if archive else urlopen(url, timeout=60)) as data:
+            for chunk in iter(lambda: data.read(1024 * 1024), b''):
+                sha.update(chunk)
+                buf.write(chunk)
+                require(buf.tell() <= 128 * 1024**2, '压缩包超出预期大小。')
+        require(sha.hexdigest() == digest, 'sing-box SHA-256 不匹配，未安装。')
+        buf.seek(0)
+        with tarfile.open(fileobj=buf, mode='r:gz') as tar:
+            item = tar.getmember(root + '/sing-box')
+            require(item.isfile(), '未找到预期的程序。')
+            with tar.extractfile(item) as src, dest.open('xb') as dst:
+                shutil.copyfileobj(src, dst)
+        dest.chmod(0o755)
+
+
+def control(*args, check=True):
+    return subprocess.run(['systemctl', *args], check=check, text=True, stdout=subprocess.PIPE)
+
+
+def check_config(root):
+    subprocess.run([str(root / 'sing-box'), '-c', str(root / 'private/server.json'), 'check'],
+                   cwd=root / 'private', check=True)
+
+
+def ready(settings):
+    host, protocols = settings['host'], settings['keys']
+    context = ssl.create_default_context()
+    deadline = time.monotonic() + (150 if set(protocols) - {'ss'} else 10)
+    reason = '服务尚未启动'
+    while time.monotonic() < deadline:
+        try:
+            if control('is-active', '--quiet', UNIT.name, check=False).returncode:
+                raise OSError('systemd 服务未运行')
+            for p in protocols:
+                if p == 'hysteria2':
+                    continue
+                with socket.create_connection(('127.0.0.1', PORTS[p]), timeout=3) as sock:
+                    if p != 'ss':
+                        with context.wrap_socket(sock, server_hostname=host):
+                            pass
+            if 'hysteria2' in protocols and not (set(protocols) & {'vless', 'vmess', 'trojan'}):
+                if not any(Path('/var/lib/genliks/acme/certificates').rglob(host + '.crt')):
+                    raise OSError('等待 Hysteria2 证书文件')
+            for port, net in endpoints(protocols):
+                if net == 'udp':
+                    with socket.socket(type=socket.SOCK_DGRAM) as probe:
+                        try:
+                            probe.bind(('0.0.0.0', port))
+                        except OSError as exc:
+                            if exc.errno != errno.EADDRINUSE:
+                                raise
+                        else:
+                            raise OSError(f'{port}/udp 尚未监听')
+            return
+        except OSError as exc:
+            reason = str(exc)
+            time.sleep(2)
+    raise RuntimeError(f'本机检查超时（{reason}）。请检查 DNS、80/tcp、系统时间和 journalctl -u genliks。')
+
+
+def load_managed():
+    private = ROOT / 'private'
+    require(not ROOT.is_symlink() and not private.is_symlink() and not UNIT.is_symlink()
+            and UNIT.is_file() and UNIT.read_text() == SERVICE, '安装目录或服务与此版本不符，拒绝覆盖。')
+    settings = json.loads((private / 'settings.json').read_text())
+    expected, files = build(settings)
+    require(json.loads((private / 'server.json').read_text()) == expected,
+            '服务端配置已被修改，停止操作，以免导出不匹配的节点。')
+    return settings, files
+
+
+def create_installation(args):
+    require(not any(os.path.lexists(path) for path in
+                    (ROOT, UNIT, '/var/lib/genliks', '/var/lib/private/genliks')),
+            '发现同名文件或状态目录，停止安装。')
+    require(control('show', '--property=LoadState', '--value', UNIT.name, check=False).stdout.strip()
+            == 'not-found', '服务名称已被使用或无法访问 systemd。')
+    for lookup in (pwd.getpwnam, grp.getgrnam):
+        try:
+            lookup('genliks')
+        except KeyError:
+            continue
+        raise ValueError('系统已有同名用户或组，停止安装。')
+    preflight(args.host, args.protocols)
+    if not ROOT.parent.exists():
+        ROOT.parent.mkdir()
+        ROOT.parent.chmod(0o755)
+    with tempfile.TemporaryDirectory(dir=ROOT.parent) as temp:
+        root = Path(temp) / 'bundle'
+        root.mkdir()
+        stage(root / 'private', new_settings(args.host, args.protocols))
+        binary(root / 'sing-box', args.archive)
+        check_config(root)
+        root.chmod(0o755)
+        with UNIT.open('x') as file:
+            try:
+                file.write(SERVICE)
+                file.flush()
+                os.fchmod(file.fileno(), 0o644)
+                root.rename(ROOT)
+            except BaseException:
+                UNIT.unlink()
+                raise
+
+
+def manage(args):
+    require(os.geteuid() == 0 and Path('/run/systemd/system').is_dir(), '部署与重新导出需要 systemd 和 root。')
+    require(platform.machine() in RELEASES, '仅支持 x86_64 / aarch64。')
+    require(int(control('--version').stdout.split()[1]) >= 249, '需要 systemd 249 或更高版本。')
+    with open('/run/genliks.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.action == 'install' and not os.path.lexists(ROOT):
+            create_installation(args)
+        settings, files = load_managed()
+        if args.action == 'install':
+            require((settings['host'], list(settings['keys'])) == (args.host, args.protocols),
+                    '参数和已安装实例不同，已保留原配置及密钥。')
+        check_config(ROOT)
+        if args.action == 'install':
+            control('daemon-reload')
+            active = control('is-active', '--quiet', UNIT.name, check=False).returncode == 0
+            try:
+                if not active:
+                    control('start', UNIT.name)
+                print('等待本机监听和证书，首次签发最长等待 150 秒。', flush=True)
+                ready(settings)
+                control('enable', UNIT.name)
+            except BaseException:
+                if not active:
+                    control('stop', UNIT.name, check=False)
+                print('保留已有凭据及证书状态。排查后可用相同参数重试。', file=sys.stderr)
+                raise
+        else:
+            ready(settings)
+        export_files(ROOT / 'private', files)
+        print('本机检查完成。仍需从外部网络逐项验证防火墙、UDP 和实际客户端。')
+
+
+def main():
+    parser = argparse.ArgumentParser(prog='bash genliks.sh', description='只管理本脚本创建的实例。')
+    sub = parser.add_subparsers(dest='action', required=True)
+    for cmd in ['render', 'install']:
+        item = sub.add_parser(cmd, help='离线输出到新目录' if cmd == 'render' else '部署到全新 systemd VPS')
+        item.add_argument('host', help='独立域名或公网 IPv4')
+        item.add_argument('--protocols', default=','.join(PORTS), help='以逗号分隔，默认 %(default)s')
+        if cmd == 'render':
+            item.add_argument('directory', type=Path)
+        else:
+            item.add_argument('--archive', type=Path, help='使用本地官方 tar.gz，仍校验 SHA-256')
+    sub.add_parser('export', help='检查已部署的本机服务并重新导出，不换密钥')
+    args = parser.parse_args()
+    if args.action != 'export':
+        args.host = normalize(args.host)
+        args.protocols = selection(args.protocols)
+        print('需要直达 VPS 的端口', ', '.join(f'{p}/{n}' for p, n in endpoints(args.protocols)))
+    if args.action == 'render':
+        files = stage(args.directory, new_settings(args.host, args.protocols))
+        export_files(args.directory, files)
+        print('仅离线生成，未安装、未申请证书、未启动服务。')
+    else:
+        manage(args)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, OSError, RuntimeError, KeyError, TypeError, subprocess.CalledProcessError,
+            tarfile.TarError) as exc:
+        sys.exit(f'操作失败：{exc}')
+PYTHON
