@@ -2,9 +2,9 @@
 config.json
 server.json
 settings.json
-clients/links.txt
-clients/subscription.b64
-clients/mihomo.yaml
+**/clients/links.txt
+**/clients/subscription.b64
+**/clients/mihomo.yaml
 /preview/
 
 # Python tests
