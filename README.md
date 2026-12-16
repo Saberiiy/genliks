@@ -10,11 +10,11 @@
 bash <(curl -fsSL https://github.com/Saberiiy/genliks/raw/main/go)
 ```
 
-1. 缺少 Git 时，启动脚本会通过 APT 安装 Git 和根证书。随后在私有临时目录执行 `git clone`，检出固定版本 `ab36142235c1`，校验 `genliks.sh` 的 SHA-256。下载或校验失败会停止。
+1. 缺少 Git 时，启动脚本会通过 APT 安装 Git 和根证书。每次启动都会在私有临时目录浅克隆 `main` 的最新提交，显示提交编号，并逐字节核对 `genliks.sh` 与该提交中的文件。下载或检查失败会停止。
 2. 输入节点域名，留空回车取消。首次安装按回车选择默认双节点，再填写独立的 REALITY 握手站点。按提示选择系统更新、BBR 并确认安装。
 3. 退出时清理临时仓库。已安装的程序和配置保存在 `/opt/genliks`。短命令不会自动卸载旧节点。需要手动检查、导出或卸载时，按下文单独下载并保留管理脚本。
 
-请不要在命令前加 `sudo` 或改成 `curl | bash`。启动脚本会按需调用 sudo，并为交互菜单保留终端输入。如需在执行前独立核对安装脚本的校验值，请使用下文的手动下载方式。
+请不要在命令前加 `sudo` 或改成 `curl | bash`。启动脚本会按需调用 sudo，并为交互菜单保留终端输入。如需在执行前查看管理脚本的内容，请使用下文的手动下载方式。
 
 ## 准备节点和握手站点
 
@@ -27,11 +27,21 @@ bash <(curl -fsSL https://github.com/Saberiiy/genliks/raw/main/go)
 在 VPS 上用自己的私有目录操作。下文的 `sudo` 在以 root 登录时可以省略。脚本使用系统 Python 3 和 OpenSSL，首次安装缺 Python 3 或根证书时会尝试通过 APT 补装。安装前核对软件源和脚本内容。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Saberiiy/genliks/ab36142235c1283145c8d818dc220bce5aa0599c/genliks.sh -o genliks.sh &&
-echo '8abfec400325a442c968a00e62b68fcc75e00806831d2211dc1723de1d8bcfa1  genliks.sh' | sha256sum -c -
+(
+  set -e
+  tmp=$(mktemp ./genliks.sh.XXXXXXXX)
+  trap 'rm -f -- "$tmp"' EXIT
+  curl -fsSL https://raw.githubusercontent.com/Saberiiy/genliks/main/genliks.sh -o "$tmp"
+  test -s "$tmp"
+  bash -n "$tmp"
+  mv -fT -- "$tmp" ./genliks.sh
+  echo '已下载 main 分支的 genliks.sh'
+)
 ```
 
-看到 `genliks.sh: OK` 后再继续。校验失败请停止。上面的命令会更新当前目录的脚本文件，本身不会变更正在运行的节点。
+每次执行上面的命令都会下载 [main 分支的管理脚本](https://github.com/Saberiiy/genliks/blob/main/genliks.sh)。下载成功、文件非空且通过 Bash 语法检查后才替换本地文件，不会更改正在运行的节点。下文的安装、导出和卸载命令使用这个本地副本。要同步最新版本，请重新执行下载命令。
+
+两种方式都信任 GitHub 上的 `main` 分支。脚本内容检查不能验证发布者身份。安装 sing-box 时仍会核对官方压缩包的 SHA-256。
 
 ## 已有节点，彻底清空再重装
 
