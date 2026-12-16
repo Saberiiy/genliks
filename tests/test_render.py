@@ -92,6 +92,7 @@ class RenderTests(unittest.TestCase):
         else:
             provider, = server['certificate_providers']
             self.assertEqual(provider['domain'], [host])
+            self.assertEqual(provider['default_server_name'], host)
             self.assertTrue(provider['disable_tls_alpn_challenge'])
         for inbound, node, link in zip(server['inbounds'], proxies, links):
             kind = node['type']
@@ -102,7 +103,7 @@ class RenderTests(unittest.TestCase):
             uri = urlsplit(link)
             self.assertEqual((uri.scheme, uri.hostname, uri.port, unquote(uri.fragment)),
                              (kind, host, port, node['name']))
-            query = parse_qs(uri.query)
+            query = parse_qs(uri.query, keep_blank_values=True)
             if kind == 'ss':
                 key = inbound['password']
                 self.assertEqual(len(base64.b64decode(key, validate=True)), 32)
@@ -137,12 +138,23 @@ class RenderTests(unittest.TestCase):
                     self.assertNotIn(tls['reality']['private_key'], f.read_text())
             else:
                 self.assertEqual(tls['certificate_provider'], provider['tag'])
+                self.assertEqual(tls['server_name'], host)
                 key = inbound['users'][0]['password']
                 self.assertEqual(unquote(uri.username), key)
                 self.assertEqual(node['password'], key)
-                self.assertEqual(node['sni'], host)
-                self.assertEqual(query['sni'], [host])
+                expected = {}
+                if host == DOMAIN:
+                    self.assertEqual(node['sni'], host)
+                    expected['sni'] = [host]
+                else:
+                    self.assertNotIn('sni', node)
+                if kind == 'trojan':
+                    expected.update(security=['tls'], type=['tcp'])
+                self.assertEqual(query, expected)
                 if kind == 'hysteria2':
+                    self.assertEqual(uri.path, '/')
+                    if not expected:
+                        self.assertNotIn('?', link)
                     self.assertEqual(inbound['masquerade']['type'], 'string')
                     self.assertEqual(inbound['masquerade']['status_code'], 200)
 

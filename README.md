@@ -178,7 +178,9 @@ sudo bash ./genliks.sh cert
 | `subscription.b64` | URI 列表的 Base64 文本，供支持这种格式的客户端读取。脚本不会创建在线订阅网址 |
 | `mihomo.yaml` | 用 Clash Verge Rev 等 Mihomo 客户端导入本地配置，在 PROXY 组选择节点。默认所有流量使用所选节点，已有分流规则时请先备份 |
 
-请使用新版 `genliks.sh export` 导出。仓库中历史文件 `gen-links.sh` 无法正确转换本版协议，请勿用它读取本版配置。
+Hysteria2 和 Trojan 使用域名时，三个文件都保留域名作为 `sni`。使用公网 IPv4 时，导出会省略 `sni`，客户端仍需校验证书中的 IP 地址。VLESS REALITY 始终使用握手站点的域名作为 SNI。
+
+已安装的节点可用新版脚本执行下方的 `export` 命令，再将新文件导入客户端。无需重建节点或更换密钥。仓库中历史文件 `gen-links.sh` 无法正确转换本版协议，请勿用它读取本版配置。
 
 **三个文件都包含认证信息。** Base64 可以直接解码。不要上传到公开仓库、在线转换站或公共文件服务器。不要分发服务端的 `settings.json`、`server.json` 或证书目录。
 

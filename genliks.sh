@@ -326,8 +326,9 @@ def build(settings):
         else:
             ib['tls'] = {'enabled': True, 'server_name': host, 'certificate_provider': 'shared'}
             ib['users'] = [{'password': key}]
-            client.update(password=key, sni=host)
-            opts = {'sni': host}
+            # IP certificates use the server address for verification, without a DNS SNI.
+            opts = {} if is_ipv4(host) else {'sni': host}
+            client.update(password=key, **opts)
             if p == 'trojan':
                 opts.update(security='tls', type='tcp')
             else:
@@ -335,7 +336,9 @@ def build(settings):
                                     'headers': {'Content-Type': 'text/html; charset=utf-8'},
                                     'content': '<!doctype html><title>Online</title><p>Online</p>'}
             suffix = '/' if p == 'hysteria2' else ''
-            link = f'{p}://{quote(key, safe="")}@{address}{suffix}?' + urlencode(opts)
+            link = f'{p}://{quote(key, safe="")}@{address}{suffix}'
+            if opts:
+                link += '?' + urlencode(opts)
         link += '#' + quote(name, safe='')
         server['inbounds'].append(ib)
         proxies.append(client)
