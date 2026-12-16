@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
-# Independent deployment prototype for a clean Debian/Ubuntu host. No existing configuration is imported.
+# Single-file deployment and host checks for Debian/Ubuntu.
 set -euo pipefail
-umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-if [[ ${1:-} == install && ${EUID} == 0 && -d /run/systemd/system ]]; then
-  if ! command -v python3 >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
-    apt-get update
-    DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y python3 ca-certificates
+if ! command -v python3 >/dev/null; then
+  if [[ ${1:-} != install || ${EUID} != 0 || ! -d /run/systemd/system || $# -lt 2 || $2 == -* ]]; then
+    echo '需要 Python 3。请先安装 python3。' >&2
+    exit 1
   fi
+  echo '安装脚本需要 Python 3，先通过当前 APT 软件源安装 python3 和根证书。'
+  apt-get -o APT::Update::Error-Mode=any update
+  DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y python3 ca-certificates
 fi
-exec python3 -I - "$@" <<'PYTHON'
+umask 077
+# Keep stdin available for prompts and APT, including when run via sudo.
+exec python3 -I /dev/fd/3 "$@" 3<<'PYTHON'
 import argparse
 import base64
 import errno
@@ -32,7 +36,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import urlopen
 import uuid
 
@@ -44,6 +48,12 @@ RELEASES = {
 PORTS = {'vless': 443, 'trojan': 8443, 'hysteria2': 443, 'vmess': 2087, 'ss': 8388}
 ROOT = Path('/opt/genliks')
 UNIT = Path('/etc/systemd/system/genliks.service')
+TCP = Path('/proc/sys/net/ipv4')
+CONGESTION = TCP / 'tcp_congestion_control'
+AVAILABLE = TCP / 'tcp_available_congestion_control'
+BBR_CONF = Path('/etc/sysctl.d/99-genliks-bbr.conf')
+BBR_CONTENT = '# Managed by genliks\nnet.ipv4.tcp_congestion_control = bbr\n'
+REBOOT = Path('/run/reboot-required')
 SERVICE = """[Unit]
 Description=Genliks sing-box
 Wants=network-online.target
@@ -216,16 +226,202 @@ def endpoints(protocols):
             yield PORTS[p], 'udp'
 
 
-def preflight(host, protocols):
-    addresses = {x[4][0] for x in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)}
-    require(len(addresses) == 1, '此原型要求一个直连公网 A 记录，暂不处理多地址或 AAAA。')
-    normalize(addresses.pop())
+def unavailable_ports(protocols):
+    busy = []
     for port, proto in endpoints(protocols):
         try:
             with socket.socket(type=socket.SOCK_STREAM if proto == 'tcp' else socket.SOCK_DGRAM) as s:
                 s.bind(('0.0.0.0', port))
-        except OSError as exc:
-            raise ValueError(f'{port}/{proto} 不可用，请检查占用。') from exc
+        except OSError:
+            busy.append(f'{port}/{proto}')
+    return busy
+
+
+def read_status(path):
+    try:
+        return path.read_text(errors='replace').strip()
+    except OSError:
+        return ''
+
+
+def probe(*cmd):
+    """Report unknown on a missing tool, insufficient privilege or timeout."""
+    try:
+        return subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True, errors='replace',
+                              env={**os.environ, 'LC_ALL': 'C'}, check=True, timeout=12).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def apt_status():
+    # Only display host names. Source URLs can contain login credentials or tokens.
+    hosts = set()
+    insecure = False
+    directory = Path('/etc/apt/sources.list.d')
+    for path in [Path('/etc/apt/sources.list'), *directory.glob('*.list'), *directory.glob('*.sources')]:
+        data = read_status(path)
+        for section in (re.split(r'\n\s*\n', data) if path.suffix == '.sources' else data.splitlines()):
+            section = re.sub(r'(?m)#.*$', '', section)
+            if re.search(r'(?im)^Enabled:\s*no\s*$', section):
+                continue
+            if re.search(r'(?i)\b(trusted|allow-insecure)\s*[:=]\s*yes\b', section):
+                insecure = True
+            # Debian cloud images commonly keep their HTTP mirrors in separate lists.
+            for name in re.findall(r'mirror\+file:/+etc/apt/mirrors/([\w.-]+\.list)(?=\s|$)', section):
+                mirror = Path('/etc/apt/mirrors') / name
+                if not mirror.is_symlink():
+                    section += '\n' + re.sub(r'(?m)#.*$', '', read_status(mirror))
+            for url in re.findall(r'https?://[^\s]+', section):
+                try:
+                    host = urlsplit(url).hostname
+                except ValueError:
+                    continue
+                if host and re.fullmatch(r'[a-z0-9.:_-]+', host):
+                    hosts.add(host)
+    print('APT 软件源主机', ', '.join(sorted(hosts)) or '未识别', '（请自行核对来源）')
+    if insecure:
+        print('警告：发现强制信任或允许不安全来源的设置，请先检查 APT 配置。')
+    result = probe('apt-get', '-s', '-o', 'Dir::Cache::pkgcache=', '-o', 'Dir::Cache::srcpkgcache=',
+                   '--with-new-pkgs', 'upgrade')
+    if result is None or not any(Path('/var/lib/apt/lists').glob('*_Packages*')):
+        print('系统更新：本地软件包索引不可用，待刷新后确认。')
+    else:
+        packages = [line for line in result.splitlines() if line.startswith('Inst ')]
+        security = sum('security' in line.partition('(')[2].lower() for line in packages)
+        print(f'系统更新：本地索引预计安装或升级 {len(packages)} 个包，含 security 标记 {security} 个（索引可能过期）。')
+
+
+def firewall_status():
+    states = []
+    ufw = probe('ufw', 'status')
+    if ufw:
+        states.append('UFW ' + ufw.splitlines()[0])
+    if probe('firewall-cmd', '--state') == 'running':
+        states.append('firewalld 运行中')
+    if probe('nft', 'list', 'tables'):
+        states.append('存在 nftables 表')
+    rules = probe('iptables', '-S')
+    if rules and re.search(r'^(-A |-P \S+ (DROP|REJECT))', rules, re.M):
+        states.append('存在 iptables 规则')
+    return '，'.join(states) or '未确认本机规则，请核对主机防火墙和云安全组'
+
+
+def report(protocols):
+    print('── VPS 环境检查 ──')
+    release = re.search(r'^PRETTY_NAME=(.+)$', read_status(Path('/etc/os-release')), re.M)
+    print('系统', release[1].strip('"') if release else platform.system(), platform.machine(), platform.release())
+    apt_status()
+    sync = probe('timedatectl', 'show', '-p', 'NTPSynchronized', '--value')
+    print('时间同步', {'yes': '已同步', 'no': '未同步'}.get(sync, '未知'))
+    print('防火墙', firewall_status())
+    ssh = dict(re.findall(r'^(\w+) (\S+)', probe('sshd', '-T') or '', re.M))
+    print('SSH 全局配置（连接匹配规则可能不同）', '密码', ssh.get('passwordauthentication', '未知'),
+          '公钥', ssh.get('pubkeyauthentication', '未知'), 'root', ssh.get('permitrootlogin', '未知'))
+    current = read_status(CONGESTION)
+    available = read_status(AVAILABLE).split()
+    print('TCP 拥塞控制', current or '未知', '· BBR',
+          '已启用' if current == 'bbr' else '可用' if 'bbr' in available else '未加载或内核不支持')
+    if probe('systemctl', 'is-active', UNIT.name) == 'active':
+        print('genliks 服务运行中，正在使用的节点端口会显示为占用。')
+    busy = unavailable_ports(protocols)
+    print('端口检查', '、'.join(busy) + ' 已占用或无权绑定' if busy else '所选端口均可绑定')
+    if REBOOT.exists():
+        print('系统提示需要重启，请安排维护时间。')
+    print('检查仅供参考，无法验证镜像可信度或公网可达性。', flush=True)
+    return busy
+
+
+def apt(*args, unattended=False):
+    env = os.environ.copy()
+    if unattended:
+        env['DEBIAN_FRONTEND'] = 'noninteractive'
+    subprocess.run(['apt-get', *args], check=True, env=env, umask=0o022)
+
+
+def update_system():
+    print('刷新软件源并升级系统包。软件包安装期间可能会重启服务。', flush=True)
+    apt('-o', 'APT::Update::Error-Mode=any', 'update')
+    options = ['--with-new-pkgs', '--no-remove']
+    unattended = not sys.stdin.isatty()
+    if unattended:
+        options.extend(['-y', '-o', 'Dpkg::Options::=--force-confold'])
+    apt(*options, 'upgrade', unattended=unattended)
+    print('系统软件包升级命令已完成。此操作不会更新独立安装的 sing-box。')
+    if REBOOT.exists():
+        print('系统提示需要重启。请自行安排重启，脚本不会重启主机。')
+
+
+def enable_bbr():
+    # Preserve the administrator's qdisc and unrelated sysctls.
+    previous = CONGESTION.read_text().strip()
+    managed = os.path.lexists(BBR_CONF)
+    if managed:
+        require(not BBR_CONF.is_symlink() and BBR_CONF.is_file() and BBR_CONF.read_text() == BBR_CONTENT,
+                f'{BBR_CONF} 已存在且内容不同，拒绝覆盖。')
+    if 'bbr' not in AVAILABLE.read_text().split():
+        require(probe('modprobe', 'tcp_bbr') is not None and 'bbr' in AVAILABLE.read_text().split(),
+                '当前内核无法加载 tcp_bbr，可能缺少模块或受虚拟化限制。')
+    created = False
+    try:
+        if previous != 'bbr':
+            CONGESTION.write_text('bbr\n')
+        require(CONGESTION.read_text().strip() == 'bbr', '内核未接受 BBR 设置。')
+        if not managed:
+            with BBR_CONF.open('x') as f:
+                created = True
+                f.write(BBR_CONTENT)
+                f.flush()
+                os.fchmod(f.fileno(), 0o644)
+                os.fsync(f.fileno())
+    except BaseException:
+        if created:
+            BBR_CONF.unlink(missing_ok=True)
+        if previous != 'bbr' and read_status(CONGESTION) == 'bbr':
+            CONGESTION.write_text(previous + '\n')
+        raise
+    print(f'BBR 已启用，原 TCP 算法为 {previous}。开机配置保存在 {BBR_CONF}。')
+
+
+def confirm(question, default=False):
+    while True:
+        answer = input(question + (' [Y/n] ' if default else ' [y/N] ')).strip().lower()
+        if not answer:
+            return default
+        if answer in ('y', 'yes', '是', 'n', 'no', '否'):
+            return answer in ('y', 'yes', '是')
+        print('请输入 y 或 n。')
+
+
+def prepare(args):
+    installing = args.action == 'install'
+    busy = report(args.protocols)
+    if installing:
+        require(not busy, '端口不可用，请先检查占用：' + '、'.join(busy))
+    interactive = sys.stdin.isatty() and not (args.update or args.bbr)
+    update = args.update or (interactive and confirm('是否更新系统软件包？可能重启部分服务'))
+    bbr = args.bbr or (interactive and confirm('是否为全机新 TCP 连接启用并持久化 BBR？'))
+    if update:
+        update_system()
+    if bbr:
+        try:
+            enable_bbr()
+        except (ValueError, OSError) as exc:
+            if not installing:
+                raise
+            print(f'警告：BBR 设置失败，继续安装节点。{exc}', file=sys.stderr)
+    if interactive and installing and not confirm('是否继续安装节点？', default=True):
+        print('已取消节点安装。已完成的系统操作保留。')
+        return False
+    if installing:
+        ca = Path('/etc/ssl/certs/ca-certificates.crt')
+        if not ca.is_file() or not ca.stat().st_size:
+            if not update:
+                apt('-o', 'APT::Update::Error-Mode=any', 'update')
+            apt('install', '--no-install-recommends', '-y', 'ca-certificates', unattended=True)
+    if not installing and not (update or bbr):
+        print('未更改系统。如需执行操作，请添加 --update 或 --bbr。')
+    return True
 
 
 def binary(dest, archive):
@@ -317,7 +513,14 @@ def create_installation(args):
         except KeyError:
             continue
         raise ValueError('系统已有同名用户或组，停止安装。')
-    preflight(args.host, args.protocols)
+    addresses = {x[4][0] for x in socket.getaddrinfo(args.host, 443, type=socket.SOCK_STREAM)}
+    require(len(addresses) == 1, '要求一个直连公网 A 记录，暂不处理多地址或 AAAA。')
+    normalize(addresses.pop())
+    if not prepare(args):
+        return False
+    # A package upgrade may have started a new listener during preparation.
+    busy = unavailable_ports(args.protocols)
+    require(not busy, '安装前端口状态已改变，请检查占用：' + '、'.join(busy))
     if not ROOT.parent.exists():
         ROOT.parent.mkdir()
         ROOT.parent.chmod(0o755)
@@ -337,16 +540,24 @@ def create_installation(args):
             except BaseException:
                 UNIT.unlink()
                 raise
+    return True
 
 
 def manage(args):
-    require(os.geteuid() == 0 and Path('/run/systemd/system').is_dir(), '部署与重新导出需要 systemd 和 root。')
+    require(os.geteuid() == 0 and Path('/run/systemd/system').is_dir(), '此操作需要 systemd 和 root。')
     require(platform.machine() in RELEASES, '仅支持 x86_64 / aarch64。')
     require(int(control('--version').stdout.split()[1]) >= 249, '需要 systemd 249 或更高版本。')
     with open('/run/genliks.lock', 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if args.action == 'install' and not os.path.lexists(ROOT):
-            create_installation(args)
+        if args.action == 'prepare':
+            prepare(args)
+            return
+        if args.action == 'install':
+            if not os.path.lexists(ROOT):
+                if not create_installation(args):
+                    return
+            else:
+                require(not (args.bbr or args.update), '已有安装，请使用 prepare 单独更新系统或设置 BBR。')
         settings, files = load_managed()
         if args.action == 'install':
             require((settings['host'], list(settings['keys'])) == (args.host, args.protocols),
@@ -375,21 +586,31 @@ def manage(args):
 def main():
     parser = argparse.ArgumentParser(prog='bash genliks.sh', description='只管理本脚本创建的实例。')
     sub = parser.add_subparsers(dest='action', required=True)
-    for cmd in ['render', 'install']:
-        item = sub.add_parser(cmd, help='离线输出到新目录' if cmd == 'render' else '部署到全新 systemd VPS')
-        item.add_argument('host', help='独立域名或公网 IPv4')
+    commands = {'check': '仅查看环境和端口', 'prepare': '检查环境，按需更新系统或启用 BBR，不更改节点',
+                'render': '离线输出到新目录', 'install': '部署到全新 systemd VPS'}
+    for cmd, description in commands.items():
+        item = sub.add_parser(cmd, help=description, description=description, allow_abbrev=False)
+        if cmd in ('install', 'render'):
+            item.add_argument('host', help='独立域名或公网 IPv4')
         item.add_argument('--protocols', default=','.join(PORTS), help='以逗号分隔，默认 %(default)s')
+        if cmd in ('prepare', 'install'):
+            item.add_argument('--update', action='store_true', help='升级系统软件包，非交互时自动确认')
+            item.add_argument('--bbr', action='store_true', help='启用并持久化全机 TCP BBR')
         if cmd == 'render':
             item.add_argument('directory', type=Path)
-        else:
+        if cmd == 'install':
             item.add_argument('--archive', type=Path, help='使用本地官方 tar.gz，仍校验 SHA-256')
     sub.add_parser('export', help='检查已部署的本机服务并重新导出，不换密钥')
     args = parser.parse_args()
-    if args.action != 'export':
+    if args.action in ('render', 'install'):
         args.host = normalize(args.host)
+    if args.action != 'export':
         args.protocols = selection(args.protocols)
-        print('需要直达 VPS 的端口', ', '.join(f'{p}/{n}' for p, n in endpoints(args.protocols)))
-    if args.action == 'render':
+        label = '检查端口' if args.action in ('check', 'prepare') else '需要直达 VPS 的端口'
+        print(label, ', '.join(f'{p}/{n}' for p, n in endpoints(args.protocols)))
+    if args.action == 'check':
+        report(args.protocols)
+    elif args.action == 'render':
         files = stage(args.directory, new_settings(args.host, args.protocols))
         export_files(args.directory, files)
         print('仅离线生成，未安装、未申请证书、未启动服务。')
@@ -400,6 +621,8 @@ def main():
 if __name__ == '__main__':
     try:
         main()
+    except (EOFError, KeyboardInterrupt):
+        sys.exit('操作已中断。请核对已完成的系统操作。')
     except (ValueError, OSError, RuntimeError, KeyError, TypeError, subprocess.CalledProcessError,
             tarfile.TarError) as exc:
         sys.exit(f'操作失败：{exc}')
