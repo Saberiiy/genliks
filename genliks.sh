@@ -449,13 +449,21 @@ def firewall_status():
     return '，'.join(states) or '未确认本机规则，请核对主机防火墙和云安全组'
 
 
+def system_version():
+    release = re.search(r'^PRETTY_NAME=(.+)$', read_status(Path('/etc/os-release')), re.M)
+    return release[1].strip('"') if release else platform.system()
+
+
+def time_sync_status():
+    sync = probe('timedatectl', 'show', '-p', 'NTPSynchronized', '--value')
+    return {'yes': '已同步', 'no': '未同步'}.get(sync, '未知')
+
+
 def report(protocols=None):
     print('── VPS 环境检查 ──')
-    release = re.search(r'^PRETTY_NAME=(.+)$', read_status(Path('/etc/os-release')), re.M)
-    print('系统', release[1].strip('"') if release else platform.system(), platform.machine(), platform.release())
+    print('系统', system_version(), platform.machine(), platform.release())
     apt_status()
-    sync = probe('timedatectl', 'show', '-p', 'NTPSynchronized', '--value')
-    print('时间同步', {'yes': '已同步', 'no': '未同步'}.get(sync, '未知'))
+    print('时间同步', time_sync_status())
     print('防火墙', firewall_status())
     ssh = dict(re.findall(r'^(\w+) (\S+)', probe('sshd', '-T') or '', re.M))
     print('SSH 全局配置（连接匹配规则可能不同）', '密码', ssh.get('passwordauthentication', '未知'),
@@ -492,22 +500,23 @@ def update_system():
     print('系统软件包升级命令已完成。此操作不会更新独立安装的 sing-box。')
 
 
-def ensure_dependencies(index_updated):
-    def missing():
-        packages = []
-        if not CA_BUNDLE.is_file() or not CA_BUNDLE.stat().st_size:
-            packages.append('ca-certificates')
-        if not shutil.which('openssl'):
-            packages.append('openssl')
-        return packages
+def missing_dependencies():
+    packages = []
+    if not CA_BUNDLE.is_file() or not CA_BUNDLE.stat().st_size:
+        packages.append('ca-certificates')
+    if not shutil.which('openssl'):
+        packages.append('openssl')
+    return packages
 
-    packages = missing()
+
+def ensure_dependencies(index_updated):
+    packages = missing_dependencies()
     if packages:
         print('正在补齐部署依赖', ', '.join(packages), flush=True)
         if not index_updated:
             apt('-o', 'APT::Update::Error-Mode=any', 'update')
         apt('install', '--no-install-recommends', '--no-remove', '-y', *packages, unattended=True)
-        remaining = missing()
+        remaining = missing_dependencies()
         require(not remaining, '部署依赖仍不可用，请检查：' + '、'.join(remaining))
 
 
@@ -552,6 +561,27 @@ def confirm(question, default=False):
         print('请输入 y 或 n。')
 
 
+def preparation_summary(updated, bbr_failed, reboot):
+    current = read_status(CONGESTION)
+    if current == 'bbr':
+        bbr = '已启用' if bbr_failed else '✓ 已启用'
+    else:
+        bbr = f'未启用（当前 {current}）' if current else '未知'
+    if bbr_failed:
+        bbr += '，本次设置失败'
+    missing = missing_dependencies()
+    sync = time_sync_status()
+    print('\n──────── 系统准备状态汇总 ────────')
+    print('系统版本    ', system_version())
+    print('系统更新    ', '✓ 已完成' if updated else '本次已跳过')
+    print('TCP BBR     ', bbr)
+    print('OpenSSL     ', '未找到' if 'openssl' in missing else '✓ 已安装')
+    print('根证书      ', '缺失或为空' if 'ca-certificates' in missing else '✓ 已就绪')
+    print('时间同步    ', '✓ 已同步' if sync == '已同步' else sync)
+    print('需要重启    ', '是' if reboot else '未检测到重启标记')
+    print('──────────────────────────────────\n', flush=True)
+
+
 def prepare(args):
     installing = args.action == 'install'
     if installing:
@@ -562,21 +592,25 @@ def prepare(args):
     if update:
         update_system()
     bbr = args.bbr or (interactive and confirm('是否为全机新 TCP 连接启用并持久化 BBR？'))
+    bbr_failed = False
     if bbr:
         try:
             enable_bbr()
         except (ValueError, OSError) as exc:
             if not installing:
                 raise
+            bbr_failed = True
             print(f'警告：BBR 设置失败，继续安装节点。{exc}', file=sys.stderr)
     if installing:
         ensure_dependencies(update)
-        if REBOOT.exists():
-            print('系统提示需要重启。建议先重启 VPS，再继续建节点。脚本不会自动重启。', flush=True)
-            if sys.stdin.isatty() and not confirm('是否暂不重启，直接继续安装？'):
-                print('已暂停，请手动重启后重新运行安装命令。')
-                return False
-    elif update and REBOOT.exists():
+    reboot = REBOOT.exists()
+    preparation_summary(update, bbr_failed, reboot)
+    if installing and reboot:
+        print('系统提示需要重启。建议先重启 VPS，再继续建节点。脚本不会自动重启。', flush=True)
+        if sys.stdin.isatty() and not confirm('是否暂不重启，直接继续安装？'):
+            print('已暂停，请手动重启后重新运行安装命令。')
+            return False
+    elif update and reboot:
         print('系统提示需要重启。请自行安排重启，脚本不会重启主机。')
     if not installing and not (update or bbr):
         print('未更改系统。如需执行操作，请添加 --update 或 --bbr。')

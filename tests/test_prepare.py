@@ -27,6 +27,7 @@ class MaintenanceTests(unittest.TestCase):
         app.CONGESTION.write_text('cubic\n')
         app.AVAILABLE.write_text('reno cubic bbr\n')
         self.run_command = self.stack.enter_context(patch.object(app.subprocess, 'run'))
+        self.sync = self.stack.enter_context(patch.object(app, 'time_sync_status', return_value='未知'))
         self.tty = self.stack.enter_context(patch.object(app.sys.stdin, 'isatty', return_value=False))
         self.args = types.SimpleNamespace(action='install', update=False, bbr=False, protocols=['ss'])
 
@@ -99,6 +100,40 @@ class MaintenanceTests(unittest.TestCase):
         report.assert_called_once_with(None)
         self.run_command.assert_not_called()
         self.assertFalse(app.BBR_CONF.exists())
+        self.assertIn('本次已跳过', self.output.getvalue())
+        self.assertIn('未启用（当前 cubic）', self.output.getvalue())
+
+    def test_summary_refreshes_status_after_upgrade_and_bbr(self):
+        self.args.update = self.args.bbr = True
+        self.sync.side_effect = ['未同步', '已同步']
+        with patch.object(app, 'probe', return_value=None), \
+                patch.object(app, 'system_version', side_effect=['old release', 'new release']), \
+                patch.object(app, 'update_system', side_effect=app.REBOOT.touch):
+            self.assertTrue(app.prepare(self.args))
+        before, after = self.output.getvalue().split('系统准备状态汇总')
+        self.assertIn('未同步', before)
+        self.assertIn('old release', before)
+        self.assertIn('new release', after)
+        for label, value in [('系统更新', '✓ 已完成'), ('TCP BBR', '✓ 已启用'),
+                             ('OpenSSL', '✓ 已安装'), ('根证书', '✓ 已就绪'),
+                             ('时间同步', '✓ 已同步'), ('需要重启', '是')]:
+            self.assertRegex(after, label + r' +' + value)
+        self.assertIn('建议先重启', after)
+
+    @patch.object(app, 'report')
+    def test_standalone_summary_does_not_install_missing_tools(self, report):
+        self.args.action = 'prepare'
+        app.CONGESTION.write_text('bbr\n')
+        app.CA_BUNDLE.unlink()
+        with patch.object(app.shutil, 'which', return_value=None):
+            self.assertTrue(app.prepare(self.args))
+        summary = self.output.getvalue().split('系统准备状态汇总')[1]
+        self.assertIn('✓ 已启用', summary)
+        self.assertIn('缺失或为空', summary)
+        self.assertIn('未找到', summary)
+        self.assertRegex(summary, r'时间同步 +未知')
+        self.assertIn('未检测到重启标记', summary)
+        self.run_command.assert_not_called()
 
     @patch.object(app, 'report', return_value=[])
     def test_prompt_defaults_and_reboot_pause(self, report):
@@ -150,6 +185,7 @@ class MaintenanceTests(unittest.TestCase):
             app.prepare(self.args)
         self.assertEqual(self.run_command.call_count, 1)
         self.assertFalse(app.BBR_CONF.exists())
+        self.assertNotIn('系统准备状态汇总', self.output.getvalue())
 
     @patch.object(app, 'probe', return_value=None)
     @patch.object(app, 'unavailable_ports', return_value=['8388/tcp'])
@@ -185,6 +221,7 @@ class MaintenanceTests(unittest.TestCase):
         with patch.object(app, 'probe', return_value=None):
             self.assertTrue(app.prepare(self.args))
             self.assertIn('BBR 设置失败', self.output.getvalue())
+            self.assertIn('未启用（当前 cubic），本次设置失败', self.output.getvalue())
             self.args.action = 'prepare'
             with self.assertRaises(ValueError):
                 app.prepare(self.args)
@@ -224,6 +261,7 @@ class InstallationFlowTests(unittest.TestCase):
         self.addCleanup(self.stack.close)
         self.output = self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         self.tty = self.stack.enter_context(patch.object(app.sys.stdin, 'isatty', return_value=True))
+        self.stack.enter_context(patch.object(app, 'probe', return_value=None))
         directory = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         for name in ('ROOT', 'UNIT', 'STATE', 'PRIVATE_STATE', 'REBOOT'):
             self.stack.enter_context(patch.object(app, name, directory / name))
@@ -254,6 +292,8 @@ class InstallationFlowTests(unittest.TestCase):
             '请输入节点域名或公网 IPv4', '输入编号', '请输入有权使用的其他 TLS 1.3 + HTTP/2 站点域名',
             'check_target', '是否继续安装节点？'])
         self.ports.assert_called_once_with(['vless', 'hysteria2'])
+        output = self.output.getvalue()
+        self.assertLess(output.index('系统准备状态汇总'), output.index('第 1 步'))
         self.assertFalse(app.ROOT.exists())
 
     def test_bad_input_and_busy_port_retry_only_node_step(self):
