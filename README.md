@@ -1,50 +1,122 @@
 # genliks
 
-在一台新的 Debian 或 Ubuntu VPS 上，用一个脚本安装 sing-box、创建节点并导出客户端配置。默认创建 VLESS、Trojan、Hysteria2、VMess 和 Shadowsocks 各一个节点，可以只选其中几种。
+在 Debian 或 Ubuntu VPS 上，用一个脚本安装 sing-box 并导出小火箭和 Mihomo 客户端配置。默认创建 **VLESS + TCP + Vision + REALITY** 和 **Hysteria2**。SS-2022、Trojan 在菜单中可选。新安装不再提供 VMess、普通 VLESS + TLS 或传统 Shadowsocks。
 
-| 你的情况 | 使用哪个脚本 |
+## 新 VPS 一行启动
+
+用 root 或有 sudo 权限的账号登录 Debian / Ubuntu，确保已安装 curl 和根证书。下面的命令会直接运行 [main 分支的启动脚本](https://github.com/Saberiiy/genliks/blob/main/go)。请先查看脚本，确认信任后在 Bash 终端中执行。
+
+```bash
+bash <(curl -fsSL https://github.com/Saberiiy/genliks/raw/main/go)
+```
+
+1. 缺少 Git 时，启动脚本会通过 APT 安装 Git 和根证书。随后在私有临时目录执行 `git clone`，检出固定版本 `ab36142235c1`，校验 `genliks.sh` 的 SHA-256。下载或校验失败会停止。
+2. 输入节点域名，留空回车取消。首次安装按回车选择默认双节点，再填写独立的 REALITY 握手站点。按提示选择系统更新、BBR 并确认安装。
+3. 退出时清理临时仓库。已安装的程序和配置保存在 `/opt/genliks`。短命令不会自动卸载旧节点。需要手动检查、导出或卸载时，按下文单独下载并保留管理脚本。
+
+请不要在命令前加 `sudo` 或改成 `curl | bash`。启动脚本会按需调用 sudo，并为交互菜单保留终端输入。如需在执行前独立核对安装脚本的校验值，请使用下文的手动下载方式。
+
+## 准备节点和握手站点
+
+- **节点地址**（示例 `node.example.com`）由客户端连接。默认组合请使用一个直连 VPS 公网 IPv4 的独立域名，只保留一条 A 记录。不要开启 CDN 代理或使用多地址、AAAA 和公网端口映射。
+- **REALITY 握手站点**（示例 `site.example.net`）仅在选择 VLESS 时需要。请填写你有权使用的另一个 HTTPS 站点的域名。它需要支持 TLS 1.3，能从这台 VPS 访问 443/TCP，证书受信且解析到不同的公网地址。只填域名，不带协议、路径或端口。脚本会验证站点连接，不会自动选择第三方网站。
+- 使用支持 systemd 249 或更新版本的 x86_64 或 arm64 系统，确认时间同步，按[所选协议](#协议和端口)放行云安全组和本机防火墙。默认组合使用 **80/TCP、443/TCP 和 443/UDP**。单独使用 REALITY 或 SS-2022 可以把节点地址填成公网 IPv4，无需给节点申请证书。
+
+## 手动下载管理脚本
+
+在 VPS 上用自己的私有目录操作。下文的 `sudo` 在以 root 登录时可以省略。脚本使用系统 Python 3 和 OpenSSL，首次安装缺 Python 3 或根证书时会尝试通过 APT 补装。安装前核对软件源和脚本内容。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Saberiiy/genliks/ab36142235c1283145c8d818dc220bce5aa0599c/genliks.sh -o genliks.sh &&
+echo '8abfec400325a442c968a00e62b68fcc75e00806831d2211dc1723de1d8bcfa1  genliks.sh' | sha256sum -c -
+```
+
+看到 `genliks.sh: OK` 后再继续。校验失败请停止。上面的命令会更新当前目录的脚本文件，本身不会变更正在运行的节点。
+
+## 已有节点，彻底清空再重装
+
+**全新 VPS 可跳过卸载。** 旧版创建的实例可以用新版脚本清除。新版不会把旧配置自动转换为新协议。删除前请确认有独立可用的 SSH 连接，并准备好新节点的地址和证书条件。
+
+```bash
+# 可选，先查看本机节点数与待删除路径
+sudo bash ./genliks.sh uninstall --dry-run
+
+# 正式执行，必须在终端输入大写 DELETE 才会删除
+sudo bash ./genliks.sh uninstall
+```
+
+未输入 `DELETE` 就会取消。确认后停止服务并撤销开机启动，永久删除本实例的服务文件、程序、节点配置、全部密钥、客户端导出文件和证书状态。**不创建备份。旧链接全部失效。** 范围限定在以下位置。
+
+- `/etc/systemd/system/genliks.service` 及其开机启动链接
+- `/opt/genliks`
+- `/var/lib/genliks` 和 systemd 动态用户对应的 `/var/lib/private/genliks`
+
+脚本会检查服务内容、目录和链接，发现不匹配会停止。不删除其他软件部署的节点、其他目录的副本、系统日志或客户端上已导入的条目。保留下载的脚本、BBR、SSH、防火墙和系统软件包。若移除了旧协议，请自行关闭不再使用的入站端口。证书需要重新申请，避免反复卸载触发签发频率限制。
+
+## 全新安装
+
+把下面的示例域名换成实际节点域名。清空旧实例后也使用同一条命令。每次全新安装独立生成随机凭据。
+
+```bash
+sudo bash ./genliks.sh install node.example.com
+```
+
+| 菜单编号 | 新建节点 |
 | --- | --- |
-| 新 VPS，想从零安装 | [genliks.sh](genliks.sh) 的 `install` 命令 |
-| 已用本项目安装，想重新导出 | `sudo bash genliks.sh export` |
-| 自己维护了 sing-box 配置 | 原有的 [gen-links.sh](gen-links.sh)，仅适合下文列出的基础配置 |
+| 1 或回车 | VLESS Vision + REALITY、Hysteria2 |
+| 2 | 默认组合和 SS-2022 |
+| 3 | 默认组合和 Trojan |
+| 4 | 全部四种 |
+| 5 / 6 / 7 / 8 | 分别只建 VLESS Reality、Hysteria2、SS-2022、Trojan |
+| 0 | 取消安装 |
 
-## 快速开始
+选择 VLESS 后会提示填写握手站点。接着可选择是否更新系统、启用 BBR，并确认安装。新客户端配置仍在 `/opt/genliks/private/clients/`，重装后务必重新导入。
 
-1. 准备 Linux x86_64 或 arm64、Bash、systemd 249 或更高版本和 root 权限。安装时若缺少 Python 3 或系统根证书，脚本会尝试通过 apt 安装。
-2. 建议先配置一个独立域名，仅保留一个指向这台 VPS 公网 IPv4 的 A 记录。确保系统时间正确。暂不支持多地址、AAAA、CDN 代理或公网端口映射。
-3. 在云安全组与主机防火墙中放行所选协议需要的入站端口。脚本会检查本机端口占用，保留现有防火墙和 SSH 设置。
-4. 在 GitHub 打开 [genliks.sh](genliks.sh)，下载原始文件到 VPS。只需这一个文件。请先检查内容，再在文件所在目录执行安装命令。
-
-**全量安装**时，将示例域名换成你的实际域名。已经以 root 登录时省略 `sudo`。
+也可以显式指定协议跳过菜单。以下是三种独立的首次安装方式，任选一条，示例域名请替换。非交互安装如果选择 VLESS，必须提供 `--reality-server`。
 
 ```bash
-sudo bash genliks.sh install node.example.com
+sudo bash ./genliks.sh install node.example.com --protocols vless,hysteria2 --reality-server site.example.net
+sudo bash ./genliks.sh install node.example.com --protocols vless,hysteria2,ss2022,trojan --reality-server site.example.net
+sudo bash ./genliks.sh install node.example.com --protocols ss2022
 ```
 
-**按需安装**时，使用 `--protocols` 指定逗号分隔的协议列表。以下命令是首次安装的另一种选择。
+## 协议和端口
 
-```bash
-sudo bash genliks.sh install node.example.com --protocols vless,trojan,hysteria2
-```
-
-**仅使用 SS** 时可以直接填写公网 IPv4，无需证书。下面的变量请先设置为 VPS 的地址。
-
-```bash
-sudo bash genliks.sh install "${VPS_IPV4:?请先设置 VPS_IPV4}" --protocols ss
-```
-
-### 默认端口
-
-| 协议参数 | 节点类型 | 允许入站 |
+| 参数 | 协议 | 入站端口 |
 | --- | --- | --- |
-| 选择任一 TLS 节点 | Let's Encrypt HTTP-01 验证、续期 | 80/TCP |
-| `vless` | VLESS over TCP + TLS | 443/TCP |
-| `trojan` | Trojan over TCP + TLS | 8443/TCP |
-| `hysteria2` | Hysteria2 | 443/UDP |
-| `vmess` | VMess over TCP + TLS，alterId 为 0 | 2087/TCP |
-| `ss` | Shadowsocks AES-256-GCM | 8388/TCP 和 8388/UDP |
+| `vless` | VLESS + TCP + xtls-rprx-vision + REALITY | 443/TCP |
+| `hysteria2` | QUIC + TLS，未认证的 HTTP/3 请求返回本地静态页面 | 443/UDP |
+| `ss2022` | Shadowsocks 2022-blake3-aes-256-gcm，32 字节随机密钥 | 8388/TCP 和 8388/UDP |
+| `trojan` | Trojan + TCP + TLS | 8443/TCP |
+| 选用 Hysteria2 或 Trojan | Let's Encrypt HTTP-01 申请证书及续期 | 80/TCP |
 
-VLESS 和 Hysteria2 可以同时使用 443，因为两者使用不同的传输协议。启用 TLS 时，脚本配置 sing-box 共享一个 ACME 证书，80/TCP 需持续允许验证请求。域名或 IP 可能出现在公开的证书透明度日志里。脚本也接受 IP 作为 TLS 端点，IP 短期证书的在线签发和客户端兼容性还有待验证。
+两个默认节点可共用端口号 443，使用的传输协议不同。TCP 与 UDP 在同一台 VPS 上共用服务器和 IP，实际表现取决于网络与客户端。Hysteria2 可能受 UDP 限制。系统 TCP BBR 不直接改变 QUIC 拥塞控制。脚本不保证特定速度或可达性。
+
+Hysteria2 和 Trojan 共用 sing-box 管理的证书。请持续保留 80/TCP 以供续期。证书域名通常会出现在公开的证书透明度日志中。SS-2022 可简写为 `ss`，需要客户端支持该加密方式。VLESS 在本机通过 OpenSSL 从 X25519 私钥导出公钥，客户端只收到公钥、short ID 等连接参数，不包含服务端私钥。
+
+## 主机检查、系统更新与 BBR
+
+检查与维护需要 Python 3。这两个命令只处理主机环境，不会转换已有协议。
+
+| 命令 | 作用 |
+| --- | --- |
+| `sudo bash genliks.sh check` | 只检查本机，不更新软件包、不加载 BBR 模块、不写配置 |
+| `sudo bash genliks.sh prepare` | 在终端分别询问是否升级系统包、是否启用 BBR，默认均为否 |
+| `sudo bash genliks.sh prepare --bbr` | 只启用并持久化 BBR |
+| `sudo bash genliks.sh prepare --update` | 只刷新 APT 索引和升级系统包 |
+| `sudo bash genliks.sh prepare --update --bbr` | 先升级系统包，再设置 BBR |
+
+**交互行为**　首次 `install` 与 `prepare` 会显示环境检查。两项维护操作均可按回车跳过。首次安装会在维护之后再确认是否继续部署，默认继续。取消部署会保留已完成的系统操作。已有安装同参重跑直接复用原配置，维护请使用 `prepare`。
+
+**自动化**　首次 `install` 也支持 `--update` 和 `--bbr`。指定任一选项时，只做明确指定的维护操作，跳过脚本提问。没有交互终端时，未指定的维护操作默认跳过。显式指定 `--update` 且标准输入不是终端时，APT 会自动确认并保留本地修改过的配置文件。交互终端中请核对 APT 自己的升级清单。
+
+**检查范围**　脚本显示系统和内核版本、APT 源主机名、基于本地索引的模拟升级结果、时间同步、主机防火墙、SSH 全局配置、端口和当前 TCP 拥塞控制。加 `--protocols ss` 等参数可缩小端口检查范围。已有节点占用对应端口是正常现象。缺少工具或权限时，部分状态会显示未知。索引可能过期，security 标记数量仅供参考。这里无法检查云安全组、证明镜像可信或排除后门。
+
+**系统更新**　先核对软件源并备份重要数据。脚本运行 `apt-get update` 和 `apt-get --with-new-pkgs --no-remove upgrade`，会升级可更新的系统包，可能重启部分服务。APT 失败时停止后续步骤。脚本不会自动重启主机、切换发行版、清理软件包或升级独立安装的 sing-box。若系统生成 `/run/reboot-required`，脚本会提示安排重启。
+
+**BBR**　脚本只使用当前内核，必要时调用 `modprobe tcp_bbr`。它为全机新 TCP 连接设置默认拥塞控制，保留原有队列规则，不直接控制 Hysteria2 的 QUIC/UDP 传输。启用后会读回验证，并写入 `/etc/sysctl.d/99-genliks-bbr.conf`。若已有同名文件内容不同，脚本拒绝覆盖。内核不支持或容器禁止写入时，`prepare` 返回失败，首次 `install` 则给出警告并继续部署。
+
+重启后用 `cat /proc/sys/net/ipv4/tcp_congestion_control` 确认输出为 `bbr`。若被其他系统策略覆盖，请检查本机 sysctl 配置。要恢复原设置，请先确认上述文件由本脚本创建，再将其移出 `/etc/sysctl.d/`，并用 `sudo sysctl -w net.ipv4.tcp_congestion_control=原算法` 恢复启用前记录的算法。
 
 ## 取回和导入配置
 
@@ -55,6 +127,8 @@ VLESS 和 Hysteria2 可以同时使用 443，因为两者使用不同的传输�
 | `links.txt` | 每行一条 URI。在 Shadowrocket（小火箭）或 v2rayN 中先试导入单条链接，按客户端版本尝试批量导入 |
 | `subscription.b64` | URI 列表的 Base64 文本，供支持这种格式的客户端读取。脚本不会创建在线订阅网址 |
 | `mihomo.yaml` | 用 Clash Verge Rev 等 Mihomo 客户端导入本地配置，在 PROXY 组选择节点。默认所有流量使用所选节点，已有分流规则时请先备份 |
+
+请使用新版 `genliks.sh export` 导出。仓库中历史文件 `gen-links.sh` 无法正确转换本版协议，请勿用它读取本版配置。
 
 **三个文件都包含认证信息。** Base64 可以直接解码。不要上传到公开仓库、在线转换站或公共文件服务器。不要分发服务端的 `settings.json`、`server.json` 或证书目录。
 
@@ -73,35 +147,25 @@ sudo systemctl disable --now genliks
 ```
 
 - 安装会校验 [sing-box 1.14.9 官方压缩包](https://github.com/SagerNet/sing-box/releases/tag/v1.14.9) 的 SHA-256。在无法访问 GitHub 的 VPS 上，可给安装命令追加 `--archive /path/to/sing-box-1.14.9-linux-amd64.tar.gz`。arm64 需使用对应压缩包。TLS 证书签发仍需要外网。
-- 程序和私有配置放在 `/opt/genliks`，服务名为 `genliks.service`，证书状态位于 `/var/lib/genliks`。脚本仅管理自己的实例。同参重跑会复用密钥，参数不同、配置被手改或发现同名实例时会拒绝覆盖。当前版本未提供调整协议、轮换密钥、升级和自动卸载命令。
+- 程序和私有配置放在 `/opt/genliks`，服务名为 `genliks.service`，证书状态位于 `/var/lib/genliks`。脚本仅管理自己的实例。同参重跑会复用密钥，参数不同、配置被手改或发现同名实例时会拒绝覆盖。如需彻底更换协议或凭据，请按上文先卸载再全新安装。
 - 首次启动等待证书约 150 秒。失败时尝试停止本次启动的服务，保留已生成的凭据。先检查 A 记录、80/TCP 可达性、CAA 和系统时间，再按同一参数重试。
-- 本机检查会验证 TCP 监听和适用的 TLS 证书，探测断开可能在日志中产生来自 127.0.0.1 的连接重置。UDP 仅检查端口占用。仅 Hysteria2 使用 TLS 时会另查证书缓存文件。请从外部网络逐个验证连接，尤其是 UDP，不要关闭证书验证来掩盖错误。
+- 本机检查会验证 TCP 监听和 Trojan 的 TLS 证书，探测断开可能在日志中产生来自 127.0.0.1 的连接重置。未选择 Trojan 时，Hysteria2 会另查证书缓存文件。UDP 仅检查端口占用。REALITY 的 TCP 连通检查无法证明客户端认证成功。请从外部网络逐个验证连接，尤其是 UDP，不要关闭证书验证来掩盖错误。
 
-## 仅预览或导出已有配置
+## 离线预览与测试
 
-在有 Python 3 的 Linux 上可以离线预览。输出目录必须尚不存在。每次预览会生成新的随机凭据，预览结果不能用于之后的正式安装。
-
-```bash
-bash genliks.sh render node.example.com ./preview
-```
-
-对于独立维护的 sing-box 配置，原来的导出命令仍然可用。它读取 JSON 并向终端输出包含密钥的结果，不会启动服务。
+Linux 上需要 Python 3、Bash 和 OpenSSL。预览会生成一套独立的随机凭据，目录必须不存在。此操作不联网，不会安装程序或启动服务。
 
 ```bash
-bash gen-links.sh node.example.com /etc/sing-box/config.json
+bash ./genliks.sh render node.example.com ./preview --reality-server site.example.net
 ```
 
-原导出脚本适用于单用户 VLESS、VMess、Trojan 的 TCP + TLS 基础配置、无混淆 Hysteria2 或传统单密码 SS。自定义 WS 路径、gRPC 服务名、REALITY、多用户、SS2022 等参数可能丢失。使用前请检查外部端点、UDP 和认证字段。
-
-## 测试
-
-在仓库根目录执行。基础测试只用 Python 标准库和 Bash，不需要 root。第二条命令还需要 PATH 中的 `sing-box` 和 `mihomo`。
+在仓库根目录执行测试。第二条命令还需要 PATH 中有 sing-box 和 Mihomo。
 
 ```bash
 python3 -m unittest discover -s tests -v
 TEST_CORES=1 python3 -m unittest discover -s tests -v
 ```
 
-测试遍历五种协议的 31 种非空组合，分别检查域名和 IPv4 的端点、凭据、订阅内容和文件权限。启用内核检查时同时运行 `sing-box check` 和 `mihomo -t`，不会启动公网服务。
+导出测试遍历四种协议的 15 种非空组合，各用域名和 IPv4 验证，共 30 组。维护和卸载测试使用模拟命令和临时目录，覆盖取消操作、目录归属、异常链接和停止服务失败等情况。
 
-已验证 Debian 13 amd64 隔离环境中的安装、重启和再次导出，以及临时受信证书下的 Mihomo 回环通信。公网 ACME 签发和续期、Ubuntu、arm64、手机端 Shadowrocket、v2rayN 与 Clash 图形界面仍需实测。
+在 Debian 13 amd64 离线虚拟机中，用预置测试证书验证了清空旧版五个节点、重新安装默认两个节点、新密钥生成、再次导出和重复卸载。另通过本机回环验证了四种节点的 YAML、Base64 和 UDP 传输。公网 ACME 申请和续期、Ubuntu、arm64、手机端 Shadowrocket 和 Clash 图形界面仍需实测。

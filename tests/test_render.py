@@ -12,7 +12,8 @@ import uuid
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'genliks.sh'
-TYPES = ('vless', 'trojan', 'hysteria2', 'vmess', 'ss')
+TYPES = ('vless', 'hysteria2', 'ss', 'trojan')
+TARGET = 'site.example'
 DOMAIN = 'test.example'
 
 
@@ -30,24 +31,31 @@ class RenderTests(unittest.TestCase):
     def test_rejects_invalid_input(self):
         for host, protocols in [('https://test.example', 'ss'), ('test.example:443', 'ss'),
                                 ('127.0.0.1', 'ss'), ('::1', 'ss'), ('10.1.2.3', 'ss'),
-                                (DOMAIN, 'vmess,vmess'), (DOMAIN, ''), (DOMAIN, 'unknown')]:
+                                (DOMAIN, 'vmess'), (DOMAIN, 'ss2022,ss'), (DOMAIN, ''), (DOMAIN, 'unknown')]:
             with self.subTest(host=host, protocols=protocols):
                 dest = self.root / 'bad'
                 self.assertNotEqual(render(host, dest, '--protocols', protocols).returncode, 0)
                 self.assertFalse(dest.exists())
 
+    def test_target_required_and_separate(self):
+        for extra in [[], ['--reality-server', DOMAIN], ['--reality-server', '8.8.8.8'],
+                      ['--protocols', 'ss2022', '--reality-server', TARGET]]:
+            self.assertNotEqual(render(DOMAIN, self.root / 'bad', *extra).returncode, 0)
+            self.assertFalse((self.root / 'bad').exists())
+
     def test_private_files_and_no_overwrite(self):
         dest = self.root / 'demo'
-        result = render(DOMAIN, dest)
+        result = render(DOMAIN, dest, '--reality-server', TARGET)
         self.assertEqual(result.returncode, 0, result.stderr)
         for path in [dest, *dest.rglob('*')]:
             self.assertEqual(path.stat().st_mode & 0o777, 0o700 if path.is_dir() else 0o600)
         keys = json.loads((dest / 'settings.json').read_text())['keys']
-        self.assertEqual(len(set(keys.values())), len(TYPES))
+        self.assertEqual(list(keys), ['vless', 'hysteria2'])
+        self.assertEqual(len(set(keys.values())), 2)
         for key in keys.values():
             self.assertNotIn(key, result.stdout + result.stderr)
         before = {p: p.read_bytes() for p in dest.rglob('*') if p.is_file()}
-        self.assertNotEqual(render(DOMAIN, dest).returncode, 0)
+        self.assertNotEqual(render(DOMAIN, dest, '--reality-server', TARGET).returncode, 0)
         self.assertEqual(before, {p: p.read_bytes() for p in dest.rglob('*') if p.is_file()})
 
     def test_every_protocol_selection(self):
@@ -59,7 +67,9 @@ class RenderTests(unittest.TestCase):
 
     def check_export(self, host, group):
         dest = self.root / (host + '-' + '-'.join(group))
-        result = render(host, dest, '--protocols', ','.join(group))
+        extra = ['--reality-server', TARGET] if 'vless' in group else []
+        requested = ['ss2022' if p == 'ss' else p for p in group]
+        result = render(host, dest, '--protocols', ','.join(requested), *extra)
         self.assertEqual(result.returncode, 0, result.stderr)
         server = json.loads((dest / 'server.json').read_text())
         clients = dest / 'clients'
@@ -77,7 +87,7 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(tuple(p['type'] for p in proxies), group)
         self.assertEqual(tuple(i['tag'] for i in server['inbounds']), group)
         self.assertEqual(len(links), len(group))
-        if group == ('ss',):
+        if not set(group).intersection({'trojan', 'hysteria2'}):
             self.assertNotIn('certificate_providers', server)
         else:
             provider, = server['certificate_providers']
@@ -89,36 +99,52 @@ class RenderTests(unittest.TestCase):
             self.assertEqual((node['server'], node['port'], node['udp']), (host, port, True))
             self.assertNotIn('skip-cert-verify', node)
             self.assertTrue(link.startswith(kind + '://'))
+            uri = urlsplit(link)
+            self.assertEqual((uri.scheme, uri.hostname, uri.port, unquote(uri.fragment)),
+                             (kind, host, port, node['name']))
+            query = parse_qs(uri.query)
             if kind == 'ss':
                 key = inbound['password']
-                self.assertEqual(node['cipher'], inbound['method'])
-                self.assertEqual(node['password'], key)
-            else:
-                self.assertTrue(inbound['tls']['enabled'])
-                self.assertEqual(inbound['tls']['certificate_provider'], provider['tag'])
-                field = 'uuid' if kind in ('vless', 'vmess') else 'password'
-                key = inbound['users'][0][field]
-                self.assertEqual(node[field], key)
-                if field == 'uuid':
-                    self.assertEqual(uuid.UUID(key).version, 4)
-                    self.assertTrue(node['tls'])
-                    self.assertEqual(node['servername'], host)
-                else:
-                    self.assertEqual(node['sni'], host)
-            if kind == 'vmess':
-                vmess = json.loads(base64.b64decode(link[8:], validate=True))
-                self.assertEqual((vmess['id'], vmess['add'], int(vmess['port']), vmess['ps']),
-                                 (key, host, port, node['name']))
-                self.assertEqual((vmess['tls'], vmess['sni']), ('tls', host))
+                self.assertEqual(len(base64.b64decode(key, validate=True)), 32)
+                self.assertEqual(inbound['method'], '2022-blake3-aes-256-gcm')
+                self.assertEqual((uri.username, unquote(uri.password)), (inbound['method'], key))
+                self.assertEqual((node['cipher'], node['password']), (inbound['method'], key))
                 continue
-            uri = urlsplit(link)
-            self.assertEqual((uri.hostname, uri.port, unquote(uri.fragment)), (host, port, node['name']))
-            if kind == 'ss':
-                auth = base64.urlsafe_b64decode(uri.username + '===').decode()
-                self.assertEqual(auth, inbound['method'] + ':' + key)
+            tls = inbound['tls']
+            self.assertTrue(tls['enabled'])
+            if kind == 'vless':
+                self.assertNotIn('certificate_provider', tls)
+                user, = inbound['users']
+                self.assertEqual(uuid.UUID(user['uuid']).version, 4)
+                self.assertEqual(uri.username, user['uuid'])
+                self.assertEqual(node['uuid'], user['uuid'])
+                self.assertEqual(user['flow'], 'xtls-rprx-vision')
+                self.assertEqual(node['flow'], user['flow'])
+                self.assertEqual(node['servername'], TARGET)
+                self.assertEqual(node['network'], 'tcp')
+                self.assertTrue(node['tls'])
+                self.assertEqual(tls['server_name'], TARGET)
+                self.assertEqual(tls['reality']['handshake'], {'server': TARGET, 'server_port': 443})
+                sid, = tls['reality']['short_id']
+                self.assertRegex(sid, '^[a-f0-9]{16}$')
+                self.assertEqual(node['reality-opts']['short-id'], sid)
+                public = node['reality-opts']['public-key']
+                self.assertEqual(len(base64.urlsafe_b64decode(public + '=')), 32)
+                self.assertEqual(query, {'encryption': ['none'], 'security': ['reality'],
+                                         'type': ['tcp'], 'flow': [user['flow']], 'sni': [TARGET],
+                                         'fp': [node['client-fingerprint']], 'pbk': [public], 'sid': [sid]})
+                for f in clients.iterdir():
+                    self.assertNotIn(tls['reality']['private_key'], f.read_text())
             else:
+                self.assertEqual(tls['certificate_provider'], provider['tag'])
+                key = inbound['users'][0]['password']
                 self.assertEqual(unquote(uri.username), key)
-                self.assertEqual(parse_qs(uri.query)['sni'], [host])
+                self.assertEqual(node['password'], key)
+                self.assertEqual(node['sni'], host)
+                self.assertEqual(query['sni'], [host])
+                if kind == 'hysteria2':
+                    self.assertEqual(inbound['masquerade']['type'], 'string')
+                    self.assertEqual(inbound['masquerade']['status_code'], 200)
 
         if os.environ.get('TEST_CORES') == '1':
             for cmd in (['sing-box', '-c', dest / 'server.json', 'check'],
