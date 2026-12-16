@@ -4,17 +4,17 @@
 
 ## 新 VPS 一行启动
 
-用 root 或可用 sudo 的账号登录 Debian / Ubuntu，在有 curl 和根证书的 Bash 终端里执行下面一行。可以先[查看启动脚本](https://github.com/Saberiiy/genliks/blob/f87d84095d336835bd7eb93a9faff028ea6185f8/go)，确认信任后再运行。
+用 root 或有 sudo 权限的账号登录 Debian / Ubuntu，确保已安装 curl 和根证书。下面的命令会直接运行 [main 分支的启动脚本](https://github.com/Saberiiy/genliks/blob/main/go)。请先查看脚本，确认信任后在 Bash 终端中执行。
 
 ```bash
-bash <(curl -fsSL https://github.com/Saberiiy/genliks/raw/f87d84095d33/go)
+bash <(curl -fsSL https://github.com/Saberiiy/genliks/raw/main/go)
 ```
 
 1. 缺少 Git 时，启动脚本会通过 APT 安装 Git 和根证书。随后在私有临时目录执行 `git clone`，检出固定版本 `ab36142235c1`，校验 `genliks.sh` 的 SHA-256。下载或校验失败会停止。
 2. 输入节点域名，留空回车取消。首次安装按回车选择默认双节点，再填写独立的 REALITY 握手站点。按提示选择系统更新、BBR 并确认安装。
 3. 退出时清理临时仓库。已安装的程序和配置保存在 `/opt/genliks`。短命令不会自动卸载旧节点。需要手动检查、导出或卸载时，按下文单独下载并保留管理脚本。
 
-请不要在命令前加 `sudo` 或改成 `curl | bash`。启动脚本会按需调用 sudo，并为交互菜单保留终端输入。短命令直接运行 GitHub 返回的启动脚本，下面的手动方式可以在执行前独立核对安装脚本的校验值。
+请不要在命令前加 `sudo` 或改成 `curl | bash`。启动脚本会按需调用 sudo，并为交互菜单保留终端输入。如需在执行前独立核对安装脚本的校验值，请使用下文的手动下载方式。
 
 ## 准备节点和握手站点
 
