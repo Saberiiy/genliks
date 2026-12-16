@@ -1,0 +1,172 @@
+"""Offline coverage for the IPv4 prompt, certificate cache and ACME renewal report."""
+import contextlib
+from datetime import datetime, timezone
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+
+SCRIPT = Path(__file__).resolve().parents[1] / 'genliks.sh'
+source = SCRIPT.read_text().split("<<'PYTHON'\n", 1)[1].rsplit('\nPYTHON', 1)[0]
+app = types.ModuleType('genliks')
+exec(compile(source, str(SCRIPT), 'exec'), app.__dict__)
+IP = '93.184.216.33'
+HOST = 'node.example'
+
+
+class PromptTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.output = self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        self.stack.enter_context(contextlib.redirect_stderr(self.output))
+        self.tty = self.stack.enter_context(patch.object(app.sys.stdin, 'isatty', return_value=True))
+        self.stack.enter_context(patch.object(app, 'unavailable_ports', return_value=[]))
+        self.target = self.stack.enter_context(patch.object(app, 'check_target'))
+
+    def test_warning_only_for_ip_with_acme(self):
+        self.assertFalse(app.warn_ip_certificate(HOST, ['hysteria2', 'trojan']))
+        self.assertFalse(app.warn_ip_certificate(IP, ['vless', 'ss']))
+        self.assertEqual(self.output.getvalue(), '')
+        self.assertTrue(app.warn_ip_certificate(IP, ['vless', 'hysteria2']))
+        self.assertTrue(app.warn_ip_certificate(IP, ['trojan']))
+        self.assertIn('80/TCP', self.output.getvalue())
+
+    def test_default_decline_retries_before_target_or_deployment(self):
+        args = types.SimpleNamespace(host=None, protocols=None, reality_server=None)
+        with patch('builtins.input', side_effect=[IP, '', '', HOST, '6']):
+            self.assertTrue(app.collect_nodes(args))
+        self.assertEqual(args.protocols, ['hysteria2'])
+        self.target.assert_called_once_with(HOST, None)
+
+    def test_explicit_yes_and_noninteractive_install(self):
+        for interactive in (True, False):
+            self.tty.return_value = interactive
+            args = types.SimpleNamespace(host=IP, protocols='trojan', reality_server=None)
+            with patch('builtins.input', side_effect=['y'] if interactive else []):
+                self.assertTrue(app.collect_nodes(args))
+        self.assertEqual(self.output.getvalue().count('约 6 天'), 2)
+
+
+class CertificateTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        root = Path(self.stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.output = self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        self.stack.enter_context(patch.object(app, 'PRIVATE_STATE', root / 'private'))
+        self.stack.enter_context(patch.object(app, 'STATE', root / 'state'))
+        app.STATE.symlink_to(app.PRIVATE_STATE)
+        self.directory = app.PRIVATE_STATE / 'acme/certificates/acme-v02.api.letsencrypt.org-directory'
+        self.crt = self.directory / HOST / (HOST + '.crt')
+        self.crt.parent.mkdir(parents=True)
+        self.meta = self.crt.with_suffix('.json')
+        ca = root / 'ca.pem'
+        self.stack.enter_context(patch.object(app, 'CA_BUNDLE', ca))
+
+        def openssl(*args):
+            subprocess.run(['openssl', *args], check=True, capture_output=True, timeout=8, cwd=root)
+
+        key = ['-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes']
+        openssl('req', '-x509', *key, '-subj', '/CN=QA issuer', '-days', '30',
+                '-keyout', 'ca.key', '-out', ca)
+        openssl('req', '-new', *key, '-subj', '/CN=QA intermediate', '-keyout', 'issuer.key', '-out', 'issuer.csr')
+        (root / 'ca-ext').write_text('basicConstraints=critical,CA:TRUE,pathlen:0\n'
+                                     'subjectKeyIdentifier=hash\nkeyUsage=critical,keyCertSign,cRLSign\n')
+        openssl('x509', '-req', '-in', 'issuer.csr', '-CA', ca, '-CAkey', 'ca.key', '-set_serial', '17',
+                '-days', '12', '-extfile', 'ca-ext', '-out', 'issuer.pem')
+        openssl('req', '-new', *key, '-subj', '/CN=' + HOST, '-keyout', 'node.key', '-out', 'node.csr')
+        (root / 'extensions').write_text(f'subjectAltName=DNS:{HOST},IP:{IP}\nauthorityKeyIdentifier=keyid\n')
+        openssl('x509', '-req', '-in', 'node.csr', '-CA', 'issuer.pem', '-CAkey', 'issuer.key',
+                '-set_serial', '128', '-days', '6', '-extfile', 'extensions', '-out', self.crt)
+        self.leaf = self.crt.read_bytes()
+        self.crt.write_bytes(self.leaf + (root / 'issuer.pem').read_bytes())
+
+    def test_missing_intermediate_is_not_trusted(self):
+        self.crt.write_bytes(self.leaf)
+        self.assertIn('验证失败', app.inspect_certificate(HOST).problem)
+
+    def test_domain_ip_and_wrong_address(self):
+        for host in (HOST, IP, 'other.example', '93.184.216.34'):
+            if host != HOST:
+                (self.directory / host).mkdir()
+                (self.directory / host / (host + '.crt')).write_bytes(self.crt.read_bytes())
+            cert = app.inspect_certificate(host)
+            self.assertEqual(not cert.problem, host in (HOST, IP))
+            self.assertEqual(cert.end - cert.start, 6 * 86400)
+
+    def test_missing_damaged_or_linked_cache_fails_closed(self):
+        saved = self.crt.read_bytes()
+        self.crt.unlink()
+        with self.assertRaisesRegex(ValueError, '未找到'):
+            app.inspect_certificate(HOST)
+        self.crt.write_text('bad PEM')
+        with self.assertRaisesRegex(ValueError, '解析'):
+            app.inspect_certificate(HOST)
+        self.crt.unlink()
+        self.meta.write_bytes(saved)
+        self.crt.symlink_to(self.meta)
+        with self.assertRaises(OSError):
+            app.inspect_certificate(HOST)
+
+    def test_renewal_schedule_matches_leaf_and_is_not_reported_as_success(self):
+        cert = app.inspect_certificate(HOST)
+        self.assertTrue(cert.identifier.endswith('.AIA'))  # DER serial 0x00 0x80
+        scheduled = cert.start + 4 * 86400
+        date = datetime.fromtimestamp(scheduled, timezone.utc).isoformat()
+        info = {'_uniqueIdentifier': cert.identifier, '_selectedTime': date}
+        self.meta.write_text(json.dumps({'issuer_data': {'renewal_info': info}}))
+        self.assertEqual(app.renewal_time(HOST, cert), scheduled)
+        with patch.object(app.time, 'time', return_value=scheduled - 3600):
+            self.assertEqual(app.certificate_report(HOST, cert, True), 0)
+        with patch.object(app.time, 'time', return_value=scheduled + 1):
+            self.assertEqual(app.certificate_report(HOST, cert, True), 2)
+        self.assertIn(app.utc(scheduled), self.output.getvalue())
+        self.assertIn('已到计划时间', self.output.getvalue())
+        self.assertNotIn('续期成功', self.output.getvalue())
+        info['_uniqueIdentifier'] = 'previous.certificate'
+        self.meta.write_text(json.dumps({'issuer_data': {'renewal_info': info}}))
+        self.assertIsNone(app.renewal_time(HOST, cert))
+
+    def test_bad_or_absent_metadata_is_not_a_failure(self):
+        cert = app.inspect_certificate(HOST)
+        self.assertIsNone(app.renewal_time(HOST, cert))
+        self.meta.write_text('invalid data')
+        self.assertEqual(app.certificate_report(HOST, cert, True), 0)
+        self.assertIn('未查到', self.output.getvalue())
+        self.assertNotIn('invalid data', self.output.getvalue())
+
+    def test_malformed_schedule_never_exposes_metadata(self):
+        cert = app.inspect_certificate(HOST)
+        for timestamp in ('untrusted text', '2099-01-01T00:00:00Z', None):
+            info = {'_uniqueIdentifier': cert.identifier, '_selectedTime': timestamp}
+            self.meta.write_text(json.dumps({'issuer_data': {'renewal_info': info}}))
+            self.assertIsNone(app.renewal_time(HOST, cert))
+        self.assertNotIn('untrusted text', self.output.getvalue())
+
+    def test_expired_not_yet_valid_soon_and_stopped(self):
+        cert = app.inspect_certificate(HOST)
+        for now, message in [(cert.start - 1, '尚未生效'), (cert.end, '已过期')]:
+            with patch.object(app.time, 'time', return_value=now):
+                current = app.inspect_certificate(HOST)
+                self.assertIn(message, current.problem)
+                self.assertEqual(app.certificate_report(HOST, current, True), 1)
+        with patch.object(app.time, 'time', return_value=cert.end - 3660):
+            self.assertEqual(app.certificate_report(HOST, cert, True), 2)
+        self.assertIn('0 天 1 小时 1 分钟', self.output.getvalue())
+        self.assertEqual(app.certificate_report(HOST, cert, False), 1)
+        self.assertIn('自动续期可能中断', self.output.getvalue())
+
+    def test_non_acme_command_skips_cache_and_service(self):
+        settings = {'host': IP, 'keys': {'ss': 'unused'}}
+        with patch.object(app, 'ROOT', self.directory), patch.object(app.os, 'geteuid', return_value=0), \
+                patch.object(app, 'load_managed', return_value=(settings, {})), \
+                patch.object(app, 'probe') as probe, patch.object(app, 'inspect_certificate') as inspect:
+            self.assertEqual(app.check_certificate(), 0)
+        inspect.assert_not_called()
+        probe.assert_not_called()
+        self.assertIn('无需申请', self.output.getvalue())

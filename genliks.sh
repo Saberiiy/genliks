@@ -17,6 +17,8 @@ umask 077
 exec python3 -I /dev/fd/3 "$@" 3<<'PYTHON'
 import argparse
 import base64
+from contextlib import ExitStack
+from datetime import datetime
 import errno
 import fcntl
 import grp
@@ -32,11 +34,13 @@ import secrets
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
+from typing import NamedTuple
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import urlopen
 import uuid
@@ -147,12 +151,16 @@ def configure_protocols(args):
     if args.protocols is None and sys.stdin.isatty():
         args.protocols = menu()
     args.protocols = selection(DEFAULT if args.protocols is None else args.protocols)
+    if warn_ip_certificate(args.host, args.protocols) and sys.stdin.isatty():
+        if not confirm('是否继续使用短期 IP 证书？按回车重新填写节点信息'):
+            return False
     if 'vless' in args.protocols:
         if args.reality_server is None and sys.stdin.isatty():
             args.reality_server = input('请输入有权使用的其他 TLS 1.3 + HTTP/2 站点域名 > ').strip()
         args.reality_server = reality_server(args.host, args.reality_server)
     else:
         require(args.reality_server is None, '仅 VLESS 使用 --reality-server。')
+    return True
 
 
 def check_target(host, target):
@@ -192,7 +200,9 @@ def collect_nodes(args):
                     print('已取消安装，已完成的系统操作保留。')
                     return False
             args.host = normalize(args.host)
-            configure_protocols(args)
+            if not configure_protocols(args):
+                args.host = args.protocols = args.reality_server = None
+                continue
             show_ports(args.protocols)
             busy = unavailable_ports(args.protocols)
             require(not busy, '端口不可用，请检查占用：' + '、'.join(busy))
@@ -258,6 +268,23 @@ def reality_node(ib, client, address, key, host, reality):
 
 def needs_certificate(protocols):
     return bool(set(protocols) & {'hysteria2', 'trojan'})
+
+
+def is_ipv4(host):
+    try:
+        ipaddress.IPv4Address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def warn_ip_certificate(host, protocols):
+    if not needs_certificate(protocols) or not is_ipv4(host):
+        return False
+    print('注意：使用公网 IPv4 部署 Hysteria2 或 Trojan 时，sing-box 将向 Let’s Encrypt '
+          '申请短期 IP 证书（约 6 天）。请保持服务运行且 80/TCP 公网可达以便自动续期，建议优先使用域名。',
+          file=sys.stderr, flush=True)
+    return True
 
 
 def build(settings):
@@ -648,6 +675,134 @@ def check_config(root):
                    cwd=private, check=True)
 
 
+def acme_asset(host, extension):
+    # CertMagic writes the cache as the service user. Never follow links inside it as root.
+    state = STATE.resolve()
+    require(state in (STATE, PRIVATE_STATE) and normalize(host) == host, '证书缓存路径异常。')
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        parent = None
+        for name in (state, 'acme', 'certificates', 'acme-v02.api.letsencrypt.org-directory', host):
+            parent = os.open(name, flags | os.O_DIRECTORY, dir_fd=parent)
+            stack.callback(os.close, parent)
+        fd = os.open(host + extension, flags | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, 'rb') as f:
+            require(stat.S_ISREG(os.fstat(fd).st_mode), '证书缓存文件类型异常。')
+            data = f.read(1024 * 1024 + 1)
+            require(len(data) <= 1024 * 1024, '证书缓存文件过大。')
+            return data
+
+
+class Certificate(NamedTuple):
+    start: int
+    end: int
+    identifier: str
+    problem: str
+
+
+def ari_identifier(details):
+    # The ACME renewal identifier uses the DER integer, including a possible sign byte.
+    aki = re.search(r'Authority Key Identifier:\s*(?:keyid:)?([0-9a-fA-F:]+)', details)
+    serial = re.search(r'^serial=([0-9a-fA-F]+)$', details, re.M)
+    if not aki or not serial:
+        return ''
+    try:
+        key = bytes.fromhex(aki[1].replace(':', ''))
+        number = bytes.fromhex(serial[1])
+    except ValueError:
+        return ''
+    if number[0] & 0x80:
+        number = b'\x00' + number
+    return '.'.join(base64.urlsafe_b64encode(v).decode().rstrip('=') for v in (key, number))
+
+
+def renewal_time(host, cert):
+    # Optional CertMagic/acmez data. Never attribute a stale schedule to a new leaf.
+    if not cert.identifier:
+        return None
+    try:
+        info = json.loads(acme_asset(host, '.json'))['issuer_data']['renewal_info']
+        if info['_uniqueIdentifier'] != cert.identifier:
+            return None
+        selected = datetime.fromisoformat(info['_selectedTime'].replace('Z', '+00:00'))
+        if selected.tzinfo and cert.start < selected.timestamp() < cert.end:
+            return selected.timestamp()
+    except (KeyError, TypeError, AttributeError, ValueError, OSError, OverflowError, RecursionError):
+        pass
+    return None
+
+
+def inspect_certificate(host):
+    try:
+        pem = acme_asset(host, '.crt')
+    except FileNotFoundError as exc:
+        raise ValueError('未找到当前节点的 ACME 证书缓存。') from exc
+    result = subprocess.run(['openssl', 'x509', '-noout', '-dates', '-serial', '-ext',
+                             'authorityKeyIdentifier'], input=pem, capture_output=True, timeout=5)
+    details = result.stdout.decode('ascii', errors='replace')
+    fields = dict(re.findall(r'^not(Before|After)=(.+)$', details, re.M))
+    require(not result.returncode and len(fields) == 2, '无法解析当前节点的证书。')
+    start, end = (ssl.cert_time_to_seconds(fields[key]) for key in ('Before', 'After'))
+    now = time.time()
+    problem = ''
+    if now < start:
+        problem = '尚未生效，请检查系统时间'
+    elif now >= end:
+        problem = '已过期'
+    else:
+        # Use the same public PEM snapshot for the leaf and the intermediate chain.
+        with tempfile.TemporaryFile() as chain:
+            chain.write(pem)
+            chain.seek(0)
+            verify = subprocess.run(['openssl', 'verify', '-purpose', 'sslserver', '-CAfile',
+                                     str(CA_BUNDLE), '-untrusted', f'/dev/fd/{chain.fileno()}',
+                                     '-verify_ip' if is_ipv4(host) else '-verify_hostname', host],
+                                    input=pem, capture_output=True, pass_fds=(chain.fileno(),), timeout=5)
+        if verify.returncode:
+            problem = '证书链或节点地址验证失败'
+    return Certificate(start, end, ari_identifier(details), problem)
+
+
+def utc(timestamp):
+    return time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(timestamp))
+
+
+def certificate_report(host, cert, active):
+    now = time.time()
+    remaining = cert.end - now
+    minutes = max(0, int(remaining // 60))
+    days, minutes = divmod(minutes, 1440)
+    hours, minutes = divmod(minutes, 60)
+    plan = renewal_time(host, cert)
+    print('── 本机 ACME 证书 ·', host, '──')
+    print('证书状态', cert.problem or '有效', '· 到期时间', utc(cert.end))
+    print('剩余有效期', f'{days} 天 {hours} 小时 {minutes} 分钟')
+    print('自动续期', '由运行中的 sing-box 管理' if active else '未确认服务运行，自动续期可能中断')
+    print('计划续期', utc(plan) if plan is not None else '未查到匹配的 ACME 续期计划')
+    soon = remaining <= min(7 * 86400, (cert.end - cert.start) / 3)
+    overdue = plan is not None and plan <= now
+    if overdue:
+        print('已到计划时间，缓存中仍为原证书。')
+    if soon and not cert.problem:
+        print('证书临近到期，请留意续期结果。')
+    if cert.problem or not active or soon or overdue:
+        print('请核对系统时间、80/TCP 公网可达性及 journalctl -u genliks 的续期日志。')
+        return 1 if cert.problem or not active else 2
+    return 0
+
+
+def check_certificate():
+    require(os.geteuid() == 0, '检查证书需要 root。')
+    require(ROOT.is_dir(), '未发现本脚本的安装目录。')
+    settings, _ = load_managed()
+    if not needs_certificate(settings['keys']):
+        print('当前协议组合无需申请本机 ACME 证书。')
+        return 0
+    host = settings['host']
+    active = probe('systemctl', 'is-active', UNIT.name) == 'active'
+    return certificate_report(host, inspect_certificate(host), active)
+
+
 def ready(settings):
     host, protocols = settings['host'], settings['keys']
     context = ssl.create_default_context()
@@ -664,9 +819,6 @@ def ready(settings):
                     if p == 'trojan':
                         with context.wrap_socket(sock, server_hostname=host):
                             pass
-            if 'hysteria2' in protocols and 'trojan' not in protocols:
-                if not any((STATE / 'acme/certificates').rglob(host + '.crt')):
-                    raise OSError('等待 Hysteria2 证书文件')
             for port, net in endpoints(protocols):
                 if net == 'udp':
                     with socket.socket(type=socket.SOCK_DGRAM) as probe:
@@ -677,8 +829,12 @@ def ready(settings):
                                 raise
                         else:
                             raise OSError(f'{port}/udp 尚未监听')
-            return
-        except OSError as exc:
+            if needs_certificate(protocols):
+                cert = inspect_certificate(host)
+                require(not cert.problem, cert.problem)
+                return cert
+            return None
+        except (OSError, ValueError) as exc:
             reason = str(exc)
             time.sleep(2)
     raise RuntimeError(f'本机检查超时（{reason}）。请检查端口、DNS、证书、系统时间和 journalctl -u genliks。')
@@ -852,7 +1008,7 @@ def manage(args):
                     control('start', UNIT.name)
                 if needs_certificate(settings['keys']):
                     print('等待本机监听和证书，首次签发最长等待 150 秒。', flush=True)
-                ready(settings)
+                cert = ready(settings)
                 control('enable', UNIT.name)
             except BaseException:
                 if not active:
@@ -860,7 +1016,9 @@ def manage(args):
                 print('保留已有凭据及证书状态。排查后可用相同参数重试。', file=sys.stderr)
                 raise
         else:
-            ready(settings)
+            cert = ready(settings)
+        if cert is not None:
+            certificate_report(settings['host'], cert, active=True)
         export_files(ROOT / 'private', files)
         print('本机检查完成。仍需从外部网络逐项验证防火墙、UDP 和实际客户端。')
 
@@ -887,6 +1045,7 @@ def main():
         if cmd == 'install':
             item.add_argument('--archive', type=Path, help='使用本地官方 tar.gz，仍校验 SHA-256')
     sub.add_parser('export', help='检查已部署的本机服务并重新导出，不换密钥')
+    sub.add_parser('cert', help='只读检查节点证书有效期和自动续期状态')
     remove = sub.add_parser('uninstall', help='删除本脚本安装的全部节点及证书，需输入 DELETE', allow_abbrev=False)
     remove.add_argument('--dry-run', action='store_true', help='只列出删除范围')
     args = parser.parse_args()
@@ -897,10 +1056,15 @@ def main():
         show_ports(args.protocols, check=True)
     if args.action == 'check':
         report(args.protocols)
+        if os.geteuid() == 0 and ROOT.is_dir():
+            check_certificate()
+    elif args.action == 'cert':
+        sys.exit(check_certificate())
     elif args.action == 'render':
         args.protocols = selection(DEFAULT if args.protocols is None else args.protocols)
         if 'vless' not in args.protocols:
             require(args.reality_server is None, '仅 VLESS 使用 --reality-server。')
+        warn_ip_certificate(args.host, args.protocols)
         show_ports(args.protocols)
         files = stage(args.directory, new_settings(args.host, args.protocols, args.reality_server))
         export_files(args.directory, files)
