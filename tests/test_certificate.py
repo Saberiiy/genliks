@@ -10,9 +10,9 @@ import types
 import unittest
 from unittest.mock import patch
 
-SCRIPT = Path(__file__).resolve().parents[1] / 'genliks.sh'
+SCRIPT = Path(__file__).resolve().parents[1] / 'genlinks.sh'
 source = SCRIPT.read_text().split("<<'PYTHON'\n", 1)[1].rsplit('\nPYTHON', 1)[0]
-app = types.ModuleType('genliks')
+app = types.ModuleType('genlinks')
 exec(compile(source, str(SCRIPT), 'exec'), app.__dict__)
 IP = '93.184.216.33'
 HOST = 'node.example'
@@ -57,21 +57,22 @@ class CertificateCommandTests(unittest.TestCase):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
-        stack.enter_context(patch.object(app, 'ROOT', root))
-        stack.enter_context(patch.object(app, 'UNIT', root / 'genliks.service'))
-        stack.enter_context(patch.object(app, 'STATE', root / 'state'))
+        for attr, name in [('CURRENT', 'genlinks'), ('LEGACY', 'genliks')]:
+            stack.enter_context(patch.object(app, attr, app.Installation(name, root)))
+        app.CURRENT.root.mkdir(parents=True)
+        app.CURRENT.unit.parent.mkdir(parents=True)
         stack.enter_context(patch.object(app.os, 'geteuid', return_value=0))
         stack.enter_context(patch.object(app, 'probe', return_value=None))
         self.report = stack.enter_context(patch.object(app, 'report'))
         stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         self.warning = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
-        app.UNIT.write_text(app.SERVICE)
+        app.CURRENT.unit.write_text(app.CURRENT.service)
         self.settings = app.new_settings(HOST, ['trojan'])
-        self.private = root / 'private'
+        self.private = app.CURRENT.root / 'private'
         app.stage(self.private, self.settings)
 
     def command(self, action):
-        with patch.object(app.sys, 'argv', ['genliks.sh', action]):
+        with patch.object(app.sys, 'argv', ['genlinks.sh', action]):
             app.main()
 
     def assert_skipped(self, reason, error=ValueError):
@@ -134,10 +135,10 @@ class CertificateTests(unittest.TestCase):
         self.addCleanup(self.stack.close)
         root = Path(self.stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         self.output = self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
-        self.stack.enter_context(patch.object(app, 'PRIVATE_STATE', root / 'private'))
-        self.stack.enter_context(patch.object(app, 'STATE', root / 'state'))
-        app.STATE.symlink_to(app.PRIVATE_STATE)
-        self.directory = app.PRIVATE_STATE / 'acme/certificates/acme-v02.api.letsencrypt.org-directory'
+        self.inst = app.Installation('genlinks', root)
+        self.inst.state.parent.mkdir(parents=True)
+        self.inst.state.symlink_to(self.inst.private_state)
+        self.directory = self.inst.private_state / 'acme/certificates/acme-v02.api.letsencrypt.org-directory'
         self.crt = self.directory / HOST / (HOST + '.crt')
         self.crt.parent.mkdir(parents=True)
         self.meta = self.crt.with_suffix('.json')
@@ -164,14 +165,14 @@ class CertificateTests(unittest.TestCase):
 
     def test_missing_intermediate_is_not_trusted(self):
         self.crt.write_bytes(self.leaf)
-        self.assertIn('验证失败', app.inspect_certificate(HOST).problem)
+        self.assertIn('验证失败', app.inspect_certificate(self.inst, HOST).problem)
 
     def test_domain_ip_and_wrong_address(self):
         for host in (HOST, IP, 'other.example', '93.184.216.34'):
             if host != HOST:
                 (self.directory / host).mkdir()
                 (self.directory / host / (host + '.crt')).write_bytes(self.crt.read_bytes())
-            cert = app.inspect_certificate(host)
+            cert = app.inspect_certificate(self.inst, host)
             self.assertEqual(not cert.problem, host in (HOST, IP))
             self.assertEqual(cert.end - cert.start, 6 * 86400)
 
@@ -179,67 +180,68 @@ class CertificateTests(unittest.TestCase):
         saved = self.crt.read_bytes()
         self.crt.unlink()
         with self.assertRaisesRegex(ValueError, '未找到'):
-            app.inspect_certificate(HOST)
+            app.inspect_certificate(self.inst, HOST)
         self.crt.write_text('bad PEM')
         with self.assertRaisesRegex(ValueError, '解析'):
-            app.inspect_certificate(HOST)
+            app.inspect_certificate(self.inst, HOST)
         self.crt.unlink()
         self.meta.write_bytes(saved)
         self.crt.symlink_to(self.meta)
         with self.assertRaises(OSError):
-            app.inspect_certificate(HOST)
+            app.inspect_certificate(self.inst, HOST)
 
     def test_renewal_schedule_matches_leaf_and_is_not_reported_as_success(self):
-        cert = app.inspect_certificate(HOST)
+        cert = app.inspect_certificate(self.inst, HOST)
         self.assertTrue(cert.identifier.endswith('.AIA'))  # DER serial 0x00 0x80
         scheduled = cert.start + 4 * 86400
         date = datetime.fromtimestamp(scheduled, timezone.utc).isoformat()
         info = {'_uniqueIdentifier': cert.identifier, '_selectedTime': date}
         self.meta.write_text(json.dumps({'issuer_data': {'renewal_info': info}}))
-        self.assertEqual(app.renewal_time(HOST, cert), scheduled)
+        self.assertEqual(app.renewal_time(self.inst, HOST, cert), scheduled)
         with patch.object(app.time, 'time', return_value=scheduled - 3600):
-            self.assertEqual(app.certificate_report(HOST, cert, True), 0)
+            self.assertEqual(app.certificate_report(self.inst, HOST, cert, True), 0)
         with patch.object(app.time, 'time', return_value=scheduled + 1):
-            self.assertEqual(app.certificate_report(HOST, cert, True), 2)
+            self.assertEqual(app.certificate_report(self.inst, HOST, cert, True), 2)
         self.assertIn(app.utc(scheduled), self.output.getvalue())
         self.assertIn('已到计划时间', self.output.getvalue())
         self.assertNotIn('续期成功', self.output.getvalue())
         info['_uniqueIdentifier'] = 'previous.certificate'
         self.meta.write_text(json.dumps({'issuer_data': {'renewal_info': info}}))
-        self.assertIsNone(app.renewal_time(HOST, cert))
+        self.assertIsNone(app.renewal_time(self.inst, HOST, cert))
 
     def test_bad_or_absent_metadata_is_not_a_failure(self):
-        cert = app.inspect_certificate(HOST)
-        self.assertIsNone(app.renewal_time(HOST, cert))
+        cert = app.inspect_certificate(self.inst, HOST)
+        self.assertIsNone(app.renewal_time(self.inst, HOST, cert))
         self.meta.write_text('invalid data')
-        self.assertEqual(app.certificate_report(HOST, cert, True), 0)
+        self.assertEqual(app.certificate_report(self.inst, HOST, cert, True), 0)
         self.assertIn('未查到', self.output.getvalue())
         self.assertNotIn('invalid data', self.output.getvalue())
 
     def test_malformed_schedule_never_exposes_metadata(self):
-        cert = app.inspect_certificate(HOST)
+        cert = app.inspect_certificate(self.inst, HOST)
         for timestamp in ('untrusted text', '2099-01-01T00:00:00Z', None):
             info = {'_uniqueIdentifier': cert.identifier, '_selectedTime': timestamp}
             self.meta.write_text(json.dumps({'issuer_data': {'renewal_info': info}}))
-            self.assertIsNone(app.renewal_time(HOST, cert))
+            self.assertIsNone(app.renewal_time(self.inst, HOST, cert))
         self.assertNotIn('untrusted text', self.output.getvalue())
 
     def test_expired_not_yet_valid_soon_and_stopped(self):
-        cert = app.inspect_certificate(HOST)
+        cert = app.inspect_certificate(self.inst, HOST)
         for now, message in [(cert.start - 1, '尚未生效'), (cert.end, '已过期')]:
             with patch.object(app.time, 'time', return_value=now):
-                current = app.inspect_certificate(HOST)
+                current = app.inspect_certificate(self.inst, HOST)
                 self.assertIn(message, current.problem)
-                self.assertEqual(app.certificate_report(HOST, current, True), 1)
+                self.assertEqual(app.certificate_report(self.inst, HOST, current, True), 1)
         with patch.object(app.time, 'time', return_value=cert.end - 3660):
-            self.assertEqual(app.certificate_report(HOST, cert, True), 2)
+            self.assertEqual(app.certificate_report(self.inst, HOST, cert, True), 2)
         self.assertIn('0 天 1 小时 1 分钟', self.output.getvalue())
-        self.assertEqual(app.certificate_report(HOST, cert, False), 1)
+        self.assertEqual(app.certificate_report(self.inst, HOST, cert, False), 1)
         self.assertIn('自动续期可能中断', self.output.getvalue())
 
     def test_non_acme_command_skips_cache_and_service(self):
         settings = {'host': IP, 'keys': {'ss': 'unused'}}
-        with patch.object(app, 'ROOT', self.directory), patch.object(app.os, 'geteuid', return_value=0), \
+        self.inst.root.mkdir(parents=True)
+        with patch.object(app, 'detect_installation', return_value=self.inst), patch.object(app.os, 'geteuid', return_value=0), \
                 patch.object(app, 'load_managed', return_value=(settings, {})), \
                 patch.object(app, 'probe') as probe, patch.object(app, 'inspect_certificate') as inspect:
             self.assertEqual(app.check_certificate(), 0)

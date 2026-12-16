@@ -8,9 +8,9 @@ import types
 import unittest
 from unittest.mock import patch
 
-SCRIPT = Path(__file__).resolve().parents[1] / 'genliks.sh'
+SCRIPT = Path(__file__).resolve().parents[1] / 'genlinks.sh'
 source = SCRIPT.read_text().split("<<'PYTHON'\n", 1)[1].rsplit('\nPYTHON', 1)[0]
-app = types.ModuleType('genliks')
+app = types.ModuleType('genlinks')
 exec(compile(source, str(SCRIPT), 'exec'), app.__dict__)
 
 
@@ -32,7 +32,7 @@ class MaintenanceTests(unittest.TestCase):
         self.args = types.SimpleNamespace(action='install', update=False, bbr=False, protocols=['ss'])
 
     def test_check_runs_without_starting_maintenance(self):
-        with patch.object(app.sys, 'argv', ['genliks.sh', 'check', '--protocols', 'ss']), \
+        with patch.object(app.sys, 'argv', ['genlinks.sh', 'check', '--protocols', 'ss']), \
                 patch.object(app, 'report', return_value=['8388/tcp']) as report, \
                 patch.object(app, 'manage') as manage:
             app.main()
@@ -43,7 +43,7 @@ class MaintenanceTests(unittest.TestCase):
         for action in ('check', 'export', 'render'):
             for option in ('--update', '--bbr'):
                 with self.subTest(action=action, option=option):
-                    args = ['genliks.sh', action, option]
+                    args = ['genlinks.sh', action, option]
                     if action == 'render':
                         args.extend(['node.example', 'preview'])
                     with patch.object(app.sys, 'argv', args), self.assertRaises(SystemExit) as exit_code:
@@ -61,6 +61,20 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(app.BBR_CONF.stat().st_mtime_ns, before)
         self.assertNotIn('qdisc', app.BBR_CONF.read_text())
         self.run_command.assert_not_called()
+
+    def test_preserve_legacy_bbr_without_creating_a_second_file(self):
+        old = app.BBR_CONF.with_name('99-genliks-bbr.conf')
+        original = '# Managed by genliks\nnet.ipv4.tcp_congestion_control = bbr\n'
+        old.write_text(original)
+        app.enable_bbr()
+        self.assertEqual(old.read_text(), original)
+        self.assertFalse(app.BBR_CONF.exists())
+        self.assertEqual(app.CONGESTION.read_text(), 'bbr\n')
+        app.BBR_CONF.write_text(app.BBR_CONTENT)
+        with self.assertRaisesRegex(ValueError, '同时存在'):
+            app.enable_bbr()
+        self.assertEqual(old.read_text(), original)
+        self.assertEqual(app.BBR_CONF.read_text(), app.BBR_CONTENT)
 
     def test_load_module_and_confirm_kernel_support(self):
         app.AVAILABLE.write_text('cubic')
@@ -263,8 +277,9 @@ class InstallationFlowTests(unittest.TestCase):
         self.tty = self.stack.enter_context(patch.object(app.sys.stdin, 'isatty', return_value=True))
         self.stack.enter_context(patch.object(app, 'probe', return_value=None))
         directory = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
-        for name in ('ROOT', 'UNIT', 'STATE', 'PRIVATE_STATE', 'REBOOT'):
-            self.stack.enter_context(patch.object(app, name, directory / name))
+        self.stack.enter_context(patch.object(app, 'REBOOT', directory / 'REBOOT'))
+        for attr, name in [('CURRENT', 'genlinks'), ('LEGACY', 'genliks')]:
+            self.stack.enter_context(patch.object(app, attr, app.Installation(name, directory)))
         self.stack.enter_context(patch.object(app.pwd, 'getpwnam', side_effect=KeyError))
         self.stack.enter_context(patch.object(app.grp, 'getgrnam', side_effect=KeyError))
         self.stack.enter_context(patch.object(app, 'control')).return_value.stdout = 'not-found'
@@ -294,7 +309,7 @@ class InstallationFlowTests(unittest.TestCase):
         self.ports.assert_called_once_with(['vless', 'hysteria2'])
         output = self.output.getvalue()
         self.assertLess(output.index('系统准备状态汇总'), output.index('第 1 步'))
-        self.assertFalse(app.ROOT.exists())
+        self.assertFalse(app.CURRENT.root.exists())
 
     def test_bad_input_and_busy_port_retry_only_node_step(self):
         self.ports.side_effect = [['443/tcp'], []]
