@@ -15,9 +15,7 @@ main() {
   set -euo pipefail
   export PATH=/usr/sbin:/usr/bin:/sbin:/bin
   local repo=https://github.com/Saberiiy/genliks.git
-  local revision=ab36142235c1283145c8d818dc220bce5aa0599c
-  local digest=8abfec400325a442c968a00e62b68fcc75e00806831d2211dc1723de1d8bcfa1
-  local host
+  local revision host
   if [[ ! -t 0 || $# != 0 ]]; then
     echo '请在交互式 Bash 终端中运行，不要传参数或使用 curl | bash。' >&2
     return 1
@@ -28,17 +26,22 @@ main() {
     as_root apt-get install -y --no-install-recommends git ca-certificates
   fi
 
-  # Fetch the tested installer even if the default branch changes or the PR is squashed.
   checkout=$(mktemp -d /tmp/genliks.XXXXXXXX)
   trap 'rm -rf -- "$checkout"' EXIT
-  echo "正在克隆 $repo 并校验安装脚本（${revision:0:12}）…"
+  echo "正在克隆 $repo 的 main 分支…"
   unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
   export GIT_TERMINAL_PROMPT=0
-  git clone --quiet --depth=1 --no-checkout "$repo" "$checkout"
+  git clone --quiet --depth=1 --single-branch --branch main --no-tags "$repo" "$checkout"
   cd "$checkout"
-  git cat-file -e "$revision^{commit}" 2>/dev/null || git fetch --quiet --depth=1 origin "$revision"
-  git checkout --quiet --detach "$revision"
-  echo "$digest  genliks.sh" | sha256sum -c -
+  # Compare against the same snapshot even if main advances during installation.
+  revision=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')
+  if [[ ! -f genliks.sh || -L genliks.sh || ! -s genliks.sh ]] ||
+     ! git cat-file blob "$revision:genliks.sh" | cmp -s - genliks.sh; then
+    echo 'genliks.sh 缺失或与 main 提交内容不符，已停止安装。' >&2
+    return 1
+  fi
+  bash -n genliks.sh
+  echo "genliks.sh 已核对，使用 main 提交 ${revision:0:12}。"
 
   read -r -p '请输入节点域名或公网 IPv4（回车取消）> ' host
   if [[ -z $host ]]; then
