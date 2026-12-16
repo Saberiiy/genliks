@@ -45,7 +45,10 @@ RELEASES = {
     'x86_64': ('amd64', '24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33'),
     'aarch64': ('arm64', '4b5430e10694163a03abe0781213a4e1d9120394c21b65edcd6337d1b3a0d505'),
 }
-PORTS = {'vless': 443, 'trojan': 8443, 'hysteria2': 443, 'vmess': 2087, 'ss': 8388}
+DEFAULT = 'vless,hysteria2'
+PORTS = {'vless': 443, 'hysteria2': 443, 'ss': 8388, 'trojan': 8443}
+STATE = Path('/var/lib/genliks')
+PRIVATE_STATE = Path('/var/lib/private/genliks')
 ROOT = Path('/opt/genliks')
 UNIT = Path('/etc/systemd/system/genliks.service')
 TCP = Path('/proc/sys/net/ipv4')
@@ -102,29 +105,136 @@ def normalize(value):
 
 
 def selection(value):
-    items = value.split(',')
+    items = ['ss' if name in ('ss2022', 'ss-2022') else name for name in value.split(',')]
     require(set(items) <= set(PORTS) and len(items) == len(set(items)), '协议无效或重复。')
     return [p for p in PORTS if p in items]
 
 
-def new_settings(host, protocols):
-    return {'version': VERSION, 'host': host, 'keys': {
-        p: str(uuid.uuid4()) if p in ('vless', 'vmess') else secrets.token_urlsafe(24)
-        for p in protocols}}
+def menu():
+    choices = [
+        (DEFAULT, 'VLESS Reality + Hysteria2（默认）'),
+        (DEFAULT + ',ss', '默认组合 + SS-2022'),
+        (DEFAULT + ',trojan', '默认组合 + Trojan'),
+        (DEFAULT + ',ss,trojan', '默认组合 + SS-2022 + Trojan'),
+        ('vless', '仅 VLESS Reality'),
+        ('hysteria2', '仅 Hysteria2'),
+        ('ss', '仅 SS-2022'),
+        ('trojan', '仅 Trojan'),
+    ]
+    print('选择节点组合（VLESS 使用 TCP + Vision + REALITY）')
+    for i, (_, title) in enumerate(choices, 1):
+        print(f'  {i}. {title}')
+    while True:
+        choice = input('输入编号 [1]，按 0 取消 > ').strip() or '1'
+        if choice == '0':
+            sys.exit('已取消。')
+        if choice in [str(i) for i in range(1, len(choices) + 1)]:
+            return choices[int(choice) - 1][0]
+        print('请选择菜单中的编号。')
 
 
-def b64(value, url=False):
-    data = value.encode('utf-8')
-    if url:
-        return base64.urlsafe_b64encode(data).decode().rstrip('=')
-    return base64.b64encode(data).decode()
+def reality_server(host, name):
+    require(name, 'VLESS 需要 --reality-server，填写你有权使用的另一 HTTPS 站点域名。')
+    target = normalize(name)
+    require(not target.split('.')[-1].isdigit() and target != host,
+            'REALITY 握手站点必须使用独立的域名，不能填本机节点地址。')
+    return target
+
+
+def configure_protocols(args):
+    if args.protocols is None and sys.stdin.isatty():
+        args.protocols = menu()
+    args.protocols = selection(DEFAULT if args.protocols is None else args.protocols)
+    if 'vless' in args.protocols:
+        if args.reality_server is None and sys.stdin.isatty():
+            args.reality_server = input('请输入有权使用的其他 TLS 1.3 站点域名 > ').strip()
+        args.reality_server = reality_server(args.host, args.reality_server)
+    else:
+        require(args.reality_server is None, '仅 VLESS 使用 --reality-server。')
+    show_ports(args.protocols)
+
+
+def check_target(host, target):
+    # Avoid a loop back to the public VLESS listener. Only check the configured HTTPS endpoint.
+    def addresses(name):
+        return {item[4][0] for item in socket.getaddrinfo(name, 443, type=socket.SOCK_STREAM)}
+
+    nodes = addresses(host)
+    require(len(nodes) == 1, '要求一个直连公网 A 记录，暂不处理多地址或 AAAA。')
+    normalize(next(iter(nodes)))
+    if target:
+        ips = addresses(target)
+        require(ips and nodes.isdisjoint(ips) and all(ipaddress.ip_address(i).is_global for i in ips),
+                '握手站点必须解析到不同于节点的公网地址。')
+        ctx = ssl.create_default_context()
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        ctx.set_alpn_protocols(['h2', 'http/1.1'])
+        try:
+            with socket.create_connection((target, 443), timeout=6) as sock:
+                with ctx.wrap_socket(sock, server_hostname=target):
+                    pass
+        except OSError as exc:
+            raise ValueError('握手站点无法完成受信的 TLS 1.3 连接，请检查站点、证书和系统时间。') from exc
+
+
+def new_settings(host, protocols, target=None):
+    keys = {}
+    for p in protocols:
+        if p == 'ss':
+            keys[p] = base64.b64encode(secrets.token_bytes(32)).decode()
+        elif p == 'vless':
+            keys[p] = str(uuid.uuid4())
+        else:
+            keys[p] = secrets.token_urlsafe(24)
+    settings = {'schema': 2, 'version': VERSION, 'host': host, 'keys': keys}
+    if 'vless' in protocols:
+        settings['reality'] = {
+            'server': reality_server(host, target),
+            'private_key': base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip('='),
+            'short_id': secrets.token_hex(8)}
+    return settings
+
+
+def public_key(private):
+    # RFC 8410 PKCS#8 / SubjectPublicKeyInfo for X25519. No private keys on the command line.
+    require(shutil.which('openssl'), '生成 Reality 公钥需要系统的 openssl 命令。')
+    require(re.fullmatch(r'[A-Za-z0-9_-]{43}', private), 'Reality 私钥格式无效。')
+    der = bytes.fromhex('302e020100300506032b656e04220420') + base64.urlsafe_b64decode(private + '=')
+    result = subprocess.run(['openssl', 'pkey', '-inform', 'DER', '-pubout', '-outform', 'DER'],
+                            input=der, stdout=subprocess.PIPE, check=True, timeout=10).stdout
+    require(len(result) == 44 and result.startswith(bytes.fromhex('302a300506032b656e032100')),
+            '无法从 X25519 私钥导出公钥。')
+    return base64.urlsafe_b64encode(result[-32:]).decode().rstrip('=')
+
+
+def reality_node(ib, client, address, key, host, reality):
+    name = reality_server(host, reality['server'])
+    sid = reality['short_id']
+    require(re.fullmatch(r'[0-9a-f]{16}', sid), 'Reality short ID 无效。')
+    public = public_key(reality['private_key'])
+    flow = 'xtls-rprx-vision'
+    ib['users'] = [{'uuid': key, 'flow': flow}]
+    ib['tls'] = {'enabled': True, 'server_name': name, 'reality': {
+        'enabled': True, 'handshake': {'server': name, 'server_port': 443},
+        'private_key': reality['private_key'], 'short_id': [sid]}}
+    client.update(uuid=key, network='tcp', tls=True, servername=name, flow=flow)
+    client['client-fingerprint'] = 'chrome'
+    client['reality-opts'] = {'public-key': public, 'short-id': sid}
+    return f'vless://{key}@{address}?' + urlencode({
+        'encryption': 'none', 'security': 'reality', 'type': 'tcp', 'flow': flow,
+        'sni': name, 'fp': 'chrome', 'pbk': public, 'sid': sid})
+
+
+def needs_certificate(protocols):
+    return bool(set(protocols) & {'hysteria2', 'trojan'})
 
 
 def build(settings):
     """Only the profiles generated here are exportable. A custom inbound is never guessed."""
     host, keys = settings['host'], settings['keys']
-    require(settings['version'] == VERSION and normalize(host) == host and
-            list(keys) == selection(','.join(keys)), '已保存的设置不属于当前版本。')
+    require(settings.get('schema') == 2, '检测到旧版节点。重建请先使用 uninstall，现有节点未修改。')
+    require(settings['version'] == VERSION and normalize(host) == host
+            and list(keys) == selection(','.join(keys)), '已保存的设置不属于当前版本。')
     server = {
         'log': {'level': 'warn'},
         'dns': {'servers': [{'type': 'local', 'tag': 'local'}]},
@@ -135,46 +245,40 @@ def build(settings):
             {'ip_cidr': ['0.0.0.0/8', '100.64.0.0/10', '169.254.0.0/16', '224.0.0.0/4',
                          'fe80::/10', 'ff00::/8'], 'action': 'reject'}], 'final': 'out'}
     }
-    if set(keys) - {'ss'}:
+    if needs_certificate(keys):
         server['certificate_providers'] = [{
             'type': 'acme', 'tag': 'shared', 'domain': [host], 'default_server_name': host,
             'provider': 'letsencrypt', 'data_directory': 'acme', 'disable_tls_alpn_challenge': True}]
     proxies, links = [], []
     for p, key in keys.items():
         port = PORTS[p]
-        name = f'{host}-{p}-{port}'
+        label = {'vless': 'vless-reality', 'ss': 'ss2022'}.get(p, p)
+        name = f'{host}-{label}-{port}'
         address = f'{host}:{port}'
         ib = {'type': 'shadowsocks' if p == 'ss' else p, 'tag': p, 'listen': '0.0.0.0', 'listen_port': port}
         client = {'name': name, 'type': p, 'server': host, 'port': port, 'udp': True}
-        if p == 'ss':
-            method = 'aes-256-gcm'
+        if p == 'vless':
+            link = reality_node(ib, client, address, key, host, settings['reality'])
+        elif p == 'ss':
+            method = '2022-blake3-aes-256-gcm'
             ib.update(method=method, password=key)
             client.update(cipher=method, password=key)
-            link = 'ss://' + b64(method + ':' + key, url=True) + '@' + address
+            require(len(base64.b64decode(key, validate=True)) == 32, 'SS-2022 密钥长度错误。')
+            link = f'ss://{method}:{quote(key, safe="")}@{address}'
         else:
             ib['tls'] = {'enabled': True, 'server_name': host, 'certificate_provider': 'shared'}
-            if p in ('vless', 'vmess'):
-                ib['users'] = [{'uuid': key}]
-                client.update(uuid=key, network='tcp', tls=True, servername=host)
-                if p == 'vmess':
-                    client.update(alterId=0, cipher='auto')
-                    payload = {'v': '2', 'ps': name, 'add': host, 'port': str(port), 'id': key,
-                               'aid': '0', 'scy': 'auto', 'net': 'tcp', 'type': 'none', 'host': '',
-                               'path': '', 'tls': 'tls', 'sni': host}
-                    link = 'vmess://' + b64(json.dumps(payload, separators=(',', ':')))
-                else:
-                    link = f'vless://{key}@{address}?' + urlencode(
-                        {'encryption': 'none', 'security': 'tls', 'sni': host, 'type': 'tcp'})
+            ib['users'] = [{'password': key}]
+            client.update(password=key, sni=host)
+            opts = {'sni': host}
+            if p == 'trojan':
+                opts.update(security='tls', type='tcp')
             else:
-                ib['users'] = [{'password': key}]
-                client.update(password=key, sni=host)
-                opts = {'sni': host}
-                if p == 'trojan':
-                    opts.update(security='tls', type='tcp')
-                suffix = '/' if p == 'hysteria2' else ''
-                link = f'{p}://{quote(key, safe="")}@{address}{suffix}?' + urlencode(opts)
-        if p != 'vmess':
-            link += '#' + quote(name, safe='')
+                ib['masquerade'] = {'type': 'string', 'status_code': 200,
+                                    'headers': {'Content-Type': 'text/html; charset=utf-8'},
+                                    'content': '<!doctype html><title>Online</title><p>Online</p>'}
+            suffix = '/' if p == 'hysteria2' else ''
+            link = f'{p}://{quote(key, safe="")}@{address}{suffix}?' + urlencode(opts)
+        link += '#' + quote(name, safe='')
         server['inbounds'].append(ib)
         proxies.append(client)
         links.append(link)
@@ -184,7 +288,7 @@ def build(settings):
     yaml = 'proxies:\n' + ''.join('  - ' + json.dumps(p) + '\n' for p in proxies)
     yaml += 'proxy-groups:\n  - ' + json.dumps(group) + '\nrules:\n  - "MATCH,PROXY"\n'
     raw = '\n'.join(links) + '\n'
-    return server, {'links.txt': raw, 'subscription.b64': b64(raw) + '\n', 'mihomo.yaml': yaml}
+    return server, {'links.txt': raw, 'subscription.b64': base64.b64encode(raw.encode()).decode() + '\n', 'mihomo.yaml': yaml}
 
 
 def write_file(path, text):
@@ -217,7 +321,7 @@ def export_files(directory, files):
 
 
 def endpoints(protocols):
-    if set(protocols) - {'ss'}:
+    if needs_certificate(protocols):
         yield 80, 'tcp'
     for p in protocols:
         if p != 'hysteria2':
@@ -226,15 +330,22 @@ def endpoints(protocols):
             yield PORTS[p], 'udp'
 
 
+def show_ports(protocols, check=False):
+    label = '检查端口' if check else '需要直达 VPS 的端口'
+    print(label, ', '.join(f'{p}/{n}' for p, n in endpoints(protocols)), flush=True)
+
+
+def port_free(port, proto):
+    try:
+        with socket.socket(type=socket.SOCK_STREAM if proto == 'tcp' else socket.SOCK_DGRAM) as sock:
+            sock.bind(('0.0.0.0', port))
+        return True
+    except OSError:
+        return False
+
+
 def unavailable_ports(protocols):
-    busy = []
-    for port, proto in endpoints(protocols):
-        try:
-            with socket.socket(type=socket.SOCK_STREAM if proto == 'tcp' else socket.SOCK_DGRAM) as s:
-                s.bind(('0.0.0.0', port))
-        except OSError:
-            busy.append(f'{port}/{proto}')
-    return busy
+    return [f'{p}/{net}' for p, net in endpoints(protocols) if not port_free(p, net)]
 
 
 def read_status(path):
@@ -450,14 +561,15 @@ def control(*args, check=True):
 
 
 def check_config(root):
-    subprocess.run([str(root / 'sing-box'), '-c', str(root / 'private/server.json'), 'check'],
-                   cwd=root / 'private', check=True)
+    private = root / 'private'
+    subprocess.run([str(root / 'sing-box'), '-c', str(private / 'server.json'), 'check'],
+                   cwd=private, check=True)
 
 
 def ready(settings):
     host, protocols = settings['host'], settings['keys']
     context = ssl.create_default_context()
-    deadline = time.monotonic() + (150 if set(protocols) - {'ss'} else 10)
+    deadline = time.monotonic() + (150 if needs_certificate(protocols) else 10)
     reason = '服务尚未启动'
     while time.monotonic() < deadline:
         try:
@@ -467,11 +579,11 @@ def ready(settings):
                 if p == 'hysteria2':
                     continue
                 with socket.create_connection(('127.0.0.1', PORTS[p]), timeout=3) as sock:
-                    if p != 'ss':
+                    if p == 'trojan':
                         with context.wrap_socket(sock, server_hostname=host):
                             pass
-            if 'hysteria2' in protocols and not (set(protocols) & {'vless', 'vmess', 'trojan'}):
-                if not any(Path('/var/lib/genliks/acme/certificates').rglob(host + '.crt')):
+            if 'hysteria2' in protocols and 'trojan' not in protocols:
+                if not any((STATE / 'acme/certificates').rglob(host + '.crt')):
                     raise OSError('等待 Hysteria2 证书文件')
             for port, net in endpoints(protocols):
                 if net == 'udp':
@@ -487,7 +599,7 @@ def ready(settings):
         except OSError as exc:
             reason = str(exc)
             time.sleep(2)
-    raise RuntimeError(f'本机检查超时（{reason}）。请检查 DNS、80/tcp、系统时间和 journalctl -u genliks。')
+    raise RuntimeError(f'本机检查超时（{reason}）。请检查端口、DNS、证书、系统时间和 journalctl -u genliks。')
 
 
 def load_managed():
@@ -513,11 +625,10 @@ def create_installation(args):
         except KeyError:
             continue
         raise ValueError('系统已有同名用户或组，停止安装。')
-    addresses = {x[4][0] for x in socket.getaddrinfo(args.host, 443, type=socket.SOCK_STREAM)}
-    require(len(addresses) == 1, '要求一个直连公网 A 记录，暂不处理多地址或 AAAA。')
-    normalize(addresses.pop())
+    configure_protocols(args)
     if not prepare(args):
         return False
+    check_target(args.host, args.reality_server)
     # A package upgrade may have started a new listener during preparation.
     busy = unavailable_ports(args.protocols)
     require(not busy, '安装前端口状态已改变，请检查占用：' + '、'.join(busy))
@@ -527,7 +638,7 @@ def create_installation(args):
     with tempfile.TemporaryDirectory(dir=ROOT.parent) as temp:
         root = Path(temp) / 'bundle'
         root.mkdir()
-        stage(root / 'private', new_settings(args.host, args.protocols))
+        stage(root / 'private', new_settings(args.host, args.protocols, args.reality_server))
         binary(root / 'sing-box', args.archive)
         check_config(root)
         root.chmod(0o755)
@@ -543,12 +654,83 @@ def create_installation(args):
     return True
 
 
+def verify_removal():
+    """Accept the exact original unit from either generation, without executing its binary."""
+    private = ROOT / 'private'
+    require(ROOT.resolve() == ROOT and ROOT.is_dir() and UNIT.resolve() == UNIT and UNIT.is_file()
+            and UNIT.read_text() == SERVICE, '服务文件或安装路径不属于本脚本，拒绝删除。')
+    require(control('show', '--property=FragmentPath', '--value', UNIT.name).stdout.strip() == str(UNIT),
+            'systemd 加载的服务路径不同，拒绝删除。')
+    require(not control('show', '--property=DropInPaths', '--value', UNIT.name).stdout.strip(),
+            '检测到额外的 systemd 服务配置，拒绝删除。')
+    require(not private.is_symlink() and private.is_dir() and not (ROOT / 'sing-box').is_symlink()
+            and (ROOT / 'sing-box').is_file(), '安装目录结构与预期不符。')
+    for directory, allowed in [(ROOT, {'sing-box', 'private'}),
+                               (private, {'server.json', 'settings.json', 'clients'}),
+                               (private / 'clients', {'links.txt', 'subscription.b64', 'mihomo.yaml'})]:
+        if directory.exists():
+            require(directory.is_dir() and all(item.name in allowed and not item.is_symlink()
+                    and (item.is_dir() if item.name in ('clients', 'private') else item.is_file())
+                    for item in directory.iterdir()), '安装目录中存在未知文件或链接，拒绝删除。')
+    settings = json.loads((private / 'settings.json').read_text())
+    require(settings.get('version') == VERSION and settings.get('schema', 1) in (1, 2)
+            and isinstance(settings.get('keys'), dict) and settings['keys']
+            and (private / 'server.json').is_file(), '无法确认节点归属，拒绝删除。')
+    if STATE.is_symlink():
+        require(STATE.resolve() == PRIVATE_STATE, '证书状态目录链接异常，拒绝删除。')
+    for state in (STATE, PRIVATE_STATE):
+        if state.is_symlink() and state == STATE:
+            continue
+        require(state.resolve() == state and (not state.exists() or
+                (state.is_dir() and all(item.name == 'acme' and not item.is_symlink()
+                                        for item in state.iterdir()))),
+                '状态目录含其他数据或链接，拒绝删除。')
+    for line in Path('/proc/self/mountinfo').read_text().splitlines():
+        mount = Path(line.split()[4])
+        require(not any(mount == p or p in mount.parents for p in (ROOT, STATE, PRIVATE_STATE, UNIT)),
+                '发现独立挂载点，拒绝删除。')
+    return len(settings['keys'])
+
+
+def uninstall(dry_run):
+    if not any(os.path.lexists(p) for p in (ROOT, UNIT, STATE, PRIVATE_STATE)):
+        print('未发现本脚本安装的节点，无需卸载。')
+        return
+    count = verify_removal()
+    print(f'将停止并禁用 {UNIT.name}，永久删除该实例全部 {count} 个节点、密钥、客户端文件和证书状态。')
+    print('删除范围', ROOT, UNIT, STATE, PRIVATE_STATE)
+    print('保留安装脚本、系统软件包、BBR、SSH、防火墙及其他服务。')
+    if dry_run:
+        print('仅预览，未执行卸载。')
+        return
+    require(sys.stdin.isatty(), '卸载需在交互终端确认。')
+    if input('旧链接将全部失效。输入 DELETE 确认，其他输入取消 > ').strip() != 'DELETE':
+        print('已取消，原节点未变更。')
+        return
+    verify_removal()
+    control('disable', '--now', UNIT.name)
+    require(control('show', '--property=ActiveState', '--value', UNIT.name).stdout.strip()
+            in ('inactive', 'failed'), '无法确认服务已停止，保留文件。')
+    # DynamicUser normally creates a public symlink and a private state directory.
+    if STATE.is_symlink():
+        STATE.unlink()
+    for path in (STATE, PRIVATE_STATE, ROOT):
+        if path.exists():
+            shutil.rmtree(path)
+    UNIT.unlink()
+    control('daemon-reload')
+    print('本机 genliks 节点已全部卸载。重新安装将生成全新的凭据。')
+
+
 def manage(args):
     require(os.geteuid() == 0 and Path('/run/systemd/system').is_dir(), '此操作需要 systemd 和 root。')
     require(platform.machine() in RELEASES, '仅支持 x86_64 / aarch64。')
     require(int(control('--version').stdout.split()[1]) >= 249, '需要 systemd 249 或更高版本。')
     with open('/run/genliks.lock', 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.action == 'uninstall':
+            uninstall(args.dry_run)
+            return
         if args.action == 'prepare':
             prepare(args)
             return
@@ -560,8 +742,11 @@ def manage(args):
                 require(not (args.bbr or args.update), '已有安装，请使用 prepare 单独更新系统或设置 BBR。')
         settings, files = load_managed()
         if args.action == 'install':
-            require((settings['host'], list(settings['keys'])) == (args.host, args.protocols),
-                    '参数和已安装实例不同，已保留原配置及密钥。')
+            protocols = selection(args.protocols) if isinstance(args.protocols, str) else args.protocols
+            require(settings['host'] == args.host and (protocols is None or list(settings['keys']) == protocols)
+                    and (args.reality_server is None or
+                         settings.get('reality', {}).get('server') == normalize(args.reality_server)),
+                    '参数和已有安装不同，已保留原配置及密钥。全新安装请先使用 uninstall。')
         check_config(ROOT)
         if args.action == 'install':
             control('daemon-reload')
@@ -569,7 +754,8 @@ def manage(args):
             try:
                 if not active:
                     control('start', UNIT.name)
-                print('等待本机监听和证书，首次签发最长等待 150 秒。', flush=True)
+                if needs_certificate(settings['keys']):
+                    print('等待本机监听和证书，首次签发最长等待 150 秒。', flush=True)
                 ready(settings)
                 control('enable', UNIT.name)
             except BaseException:
@@ -592,7 +778,9 @@ def main():
         item = sub.add_parser(cmd, help=description, description=description, allow_abbrev=False)
         if cmd in ('install', 'render'):
             item.add_argument('host', help='独立域名或公网 IPv4')
-        item.add_argument('--protocols', default=','.join(PORTS), help='以逗号分隔，默认 %(default)s')
+        item.add_argument('--protocols', help='vless,hysteria2,ss2022,trojan 中任选，默认 vless,hysteria2')
+        if cmd in ('render', 'install'):
+            item.add_argument('--reality-server', help='VLESS 的 TLS 1.3 握手站点域名（须有使用授权）')
         if cmd in ('prepare', 'install'):
             item.add_argument('--update', action='store_true', help='升级系统软件包，非交互时自动确认')
             item.add_argument('--bbr', action='store_true', help='启用并持久化全机 TCP BBR')
@@ -601,17 +789,22 @@ def main():
         if cmd == 'install':
             item.add_argument('--archive', type=Path, help='使用本地官方 tar.gz，仍校验 SHA-256')
     sub.add_parser('export', help='检查已部署的本机服务并重新导出，不换密钥')
+    remove = sub.add_parser('uninstall', help='删除本脚本安装的全部节点及证书，需输入 DELETE', allow_abbrev=False)
+    remove.add_argument('--dry-run', action='store_true', help='只列出删除范围')
     args = parser.parse_args()
     if args.action in ('render', 'install'):
         args.host = normalize(args.host)
-    if args.action != 'export':
-        args.protocols = selection(args.protocols)
-        label = '检查端口' if args.action in ('check', 'prepare') else '需要直达 VPS 的端口'
-        print(label, ', '.join(f'{p}/{n}' for p, n in endpoints(args.protocols)))
+    if args.action in ('check', 'prepare'):
+        args.protocols = selection(DEFAULT if args.protocols is None else args.protocols)
+        show_ports(args.protocols, check=True)
     if args.action == 'check':
         report(args.protocols)
     elif args.action == 'render':
-        files = stage(args.directory, new_settings(args.host, args.protocols))
+        args.protocols = selection(DEFAULT if args.protocols is None else args.protocols)
+        if 'vless' not in args.protocols:
+            require(args.reality_server is None, '仅 VLESS 使用 --reality-server。')
+        show_ports(args.protocols)
+        files = stage(args.directory, new_settings(args.host, args.protocols, args.reality_server))
         export_files(args.directory, files)
         print('仅离线生成，未安装、未申请证书、未启动服务。')
     else:
@@ -623,7 +816,7 @@ if __name__ == '__main__':
         main()
     except (EOFError, KeyboardInterrupt):
         sys.exit('操作已中断。请核对已完成的系统操作。')
-    except (ValueError, OSError, RuntimeError, KeyError, TypeError, subprocess.CalledProcessError,
+    except (ValueError, OSError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError,
             tarfile.TarError) as exc:
         sys.exit(f'操作失败：{exc}')
 PYTHON
