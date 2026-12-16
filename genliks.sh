@@ -1029,7 +1029,7 @@ def manage(args):
 def main():
     parser = argparse.ArgumentParser(prog='bash genliks.sh', description='只管理本脚本创建的实例。')
     sub = parser.add_subparsers(dest='action', required=True)
-    commands = {'check': '仅查看环境和端口', 'prepare': '检查环境，按需更新系统或启用 BBR，不更改节点',
+    commands = {'check': '只读检查环境、端口及已安装节点的证书', 'prepare': '检查环境，按需更新系统或启用 BBR，不更改节点',
                 'render': '离线输出到新目录', 'install': '部署到全新 systemd VPS'}
     for cmd, description in commands.items():
         item = sub.add_parser(cmd, help=description, description=description, allow_abbrev=False)
@@ -1060,7 +1060,12 @@ def main():
     if args.action == 'check':
         report(args.protocols)
         if os.geteuid() == 0 and ROOT.is_dir():
-            check_certificate()
+            try:
+                check_certificate()
+            except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
+                print('证书检查跳过：节点配置不完整或格式有误。', file=sys.stderr)
+            except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                print(f'证书检查跳过：{exc}', file=sys.stderr)
     elif args.action == 'cert':
         sys.exit(check_certificate())
     elif args.action == 'render':
