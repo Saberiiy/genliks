@@ -27,6 +27,8 @@ bash <(curl -fsSL https://github.com/Saberiiy/genlinks/raw/main/go)
 1. **节点信息与检查**　输入节点域名，留空回车取消。选择协议组合，默认双节点需再填写独立的 REALITY 握手站点。脚本检查所选端口能否绑定、DNS 解析和握手站点的受信 TLS 1.3 连接及 HTTP/2 协商。检查失败可重新填写，无需重复系统准备。
 2. **确认并部署**　核对节点地址和协议后确认。脚本复查端口，生成配置，下载并校验 sing-box，启动服务，按需等待证书，最后导出客户端文件。取消部署会保留已完成的系统操作。
 
+看到“客户端文件”及保存路径后，按[取回和导入配置](#取回和导入配置)中的 macOS 或 Windows 步骤下载到自己的电脑。
+
 第 0 步结束时，会在重启提示和节点配置之前显示**系统准备状态汇总**。单独运行 `prepare` 也会显示。系统更新一栏记录本次是否执行了升级，其他各项按操作后的实际状态显示。
 
 ```text
@@ -179,11 +181,47 @@ sudo bash ./genlinks.sh cert
 
 ## 取回和导入配置
 
-本机检查通过后，新安装的客户端文件写到 **`/opt/genlinks/private/clients/`**，原有安装仍写到 **`/opt/genliks/private/clients/`**。默认目录权限 0700、文件权限 0600。通过可信的 SSH 或 SFTP 会话取回所需文件。普通账号可通过已授权的 sudo 读取指定文件。
+**在自己的电脑上新开一个终端窗口执行下载命令。** 已登录 VPS 的 SSH 窗口可以保留。下面用 `scp` 通过 SSH 把整个 `clients` 文件夹复制到电脑的“下载”目录。重复下载会覆盖同名文件，保存多台 VPS 的配置时请先给已有的 `clients` 文件夹改名。
+
+- 将 `203.0.113.10` 和 `2222` 换成平时 SSH 登录 VPS 使用的地址和端口。默认端口为 `22`。`scp` 用大写 `-P` 指定端口，`ssh` 用小写 `-p`。
+- 以脚本输出的路径为准。新安装使用 `/opt/genlinks/private/clients`，改名前的安装请将命令中的路径换成 `/opt/genliks/private/clients`。
+- 示例假设你平时就能用 `root` 登录。首次连接请核对 SSH 主机指纹，再按提示输入密码或使用已有密钥。若平时用 `-i` 指定私钥，请在 `-r` 后加上 `-i "本机私钥路径"`。
+
+### macOS
+
+在“终端”中按 `Command + N` 新开窗口，执行以下命令。下载完成后，访达会打开 `~/Downloads/clients`。
+
+```bash
+scp -P 2222 -r root@203.0.113.10:/opt/genlinks/private/clients "$HOME/Downloads/" && open "$HOME/Downloads/clients"
+```
+
+### Windows 10 / 11
+
+在开始菜单打开 **PowerShell**，执行以下命令。下载完成后，文件资源管理器会打开用户目录下的 `Downloads\clients`。如果改过“下载”目录的位置，请把第一行的路径改为实际位置。
+
+```powershell
+$downloads = Join-Path $env:USERPROFILE 'Downloads'
+scp.exe -P 2222 -r root@203.0.113.10:/opt/genlinks/private/clients "$downloads"
+if ($LASTEXITCODE -eq 0) { Invoke-Item -LiteralPath (Join-Path $downloads 'clients') }
+```
+
+如果提示找不到 `scp.exe`，在 Windows 设置中搜索“可选功能”，安装 **OpenSSH 客户端** 后重新打开 PowerShell。也可以用 WinSCP 选择 **SFTP**，填写相同的 SSH 地址、端口和账号，登录后将远端的 `clients` 文件夹拖到本地。
+
+**遇到 `Permission denied` 时**，先确认 SSH 账号和目录读取权限。VPS 上的目录默认权限为 `0700`，文件为 `0600`。普通账号可通过已授权的 `sudo` 读取指定文件，但 `scp` 不会自动调用远端的 `sudo`。请勿为下载而开放 root 登录或放宽目录权限。
+
+### 小火箭如何添加节点
+
+1. 在使用 Shadowrocket 的设备上打开 `links.txt`。如果文件在 Mac 上，可以用隔空投送将它传到自己的 iPhone。
+2. 复制一整行节点链接，从 `vless://`、`hysteria2://`、`ss://` 或 `trojan://` 开头一直复制到该行末尾。
+3. 打开 Shadowrocket，按提示添加节点。如果没有提示，在首页点“粘贴”。添加其他节点时重复以上操作。
+
+首页的“导入…”可用于恢复 Shadowrocket 自己导出的 `.json` 节点备份，具体入口随版本而异。脚本目前只生成下表中的三个文件。**请勿将 `links.txt` 改名为 `.json`，也不要导入 VPS 上的 `server.json`。** 参见社区手册的[添加节点](https://github.com/LOWERTOP/Shadowrocket#添加节点)和[节点数据管理](https://github.com/LOWERTOP/Shadowrocket#节点数据管理)。
+
+### 导出文件用途
 
 | 文件 | 建议用法 |
 | --- | --- |
-| `links.txt` | 每行一条 URI。在 Shadowrocket（小火箭）或 v2rayN 中先试导入单条链接，按客户端版本尝试批量导入 |
+| `links.txt` | 每行一条节点链接，可复制到 Shadowrocket（小火箭）或 v2rayN 中添加节点 |
 | `subscription.b64` | URI 列表的 Base64 文本，供支持这种格式的客户端读取。脚本不会创建在线订阅网址 |
 | `mihomo.yaml` | 用 Clash Verge Rev 等 Mihomo 客户端导入本地配置，在 PROXY 组选择节点。默认所有流量使用所选节点，已有分流规则时请先备份 |
 
