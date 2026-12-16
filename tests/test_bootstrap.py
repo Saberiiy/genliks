@@ -21,9 +21,9 @@ git() {
   fi
 }
 as_root() {
-  [[ $1 == bash && $2 == "$checkout/genliks.sh" && $3 == install && $# == 4 ]] || return 1
+  [[ $1 == bash && $2 == "$checkout/genliks.sh" && $3 == install && $# == 3 ]] || return 1
   read -r answer
-  echo "INSTALL $4 $answer"
+  echo "INSTALL $answer"
   cat "$2"
   [[ $scenario != failed_install ]]
 }
@@ -67,35 +67,34 @@ class BootstrapTests(unittest.TestCase):
         self.assertFalse(Path(first.split()[2]).exists())
         return result
 
-    def test_clone_verify_and_keep_stdin_for_menu(self):
-        result = self.launch('node.example.com\n4\n')
+    def test_clone_verify_and_keep_first_answer_for_system_preparation(self):
+        result = self.launch('yes\nno\n')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('INSTALL node.example.com 4', result.stdout)
+        self.assertIn('INSTALL yes\n', result.stdout)
         self.assertLess(result.stdout.index(self.git('rev-parse', 'main')[:12]), result.stdout.index('INSTALL '))
 
     def test_next_launch_follows_updated_main_even_with_another_default_branch(self):
-        self.assertIn('# first', self.launch('node.example.com\n1\n').stdout)
+        self.assertIn('# first', self.launch('n\n').stdout)
         revision = self.commit('second')
         self.git('checkout', '-qb', 'other', 'HEAD~1')
-        result = self.launch('node.example.com\n1\n')
+        result = self.launch('n\n')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(revision[:12], result.stdout)
         self.assertIn('# second', result.stdout)
 
-    def test_cancel_and_option_input_never_install(self):
-        for answer, status in [('\n', 0), ('--update\n', 1)]:
-            result = self.launch(answer)
-            self.assertEqual(result.returncode, status)
-            self.assertNotIn('INSTALL ', result.stdout)
+    def test_blank_first_answer_is_passed_to_installer(self):
+        result = self.launch('\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('INSTALL \n', result.stdout)
 
     def test_clone_and_content_failures_stop_before_install(self):
         for scenario in ('offline', 'corrupt'):
-            result = self.launch('node.example.com\n1\n', scenario)
+            result = self.launch('n\n', scenario)
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn('INSTALL ', result.stdout)
 
     def test_preserves_failure_status(self):
-        result = self.launch('node.example.com\n1\n', 'failed_install')
+        result = self.launch('n\n', 'failed_install')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('INSTALL ', result.stdout)
 

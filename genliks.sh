@@ -3,7 +3,8 @@
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 if ! command -v python3 >/dev/null; then
-  if [[ ${1:-} != install || ${EUID} != 0 || ! -d /run/systemd/system || $# -lt 2 || $2 == -* ]]; then
+  if [[ ${1:-} != install || ${EUID} != 0 || ! -d /run/systemd/system ||
+        ( ! -t 0 && ( $# -lt 2 || ${2:-} == -* ) ) || ${2:-} == -h || ${2:-} == --help ]]; then
     echo '需要 Python 3。请先安装 python3。' >&2
     exit 1
   fi
@@ -16,6 +17,8 @@ umask 077
 exec python3 -I /dev/fd/3 "$@" 3<<'PYTHON'
 import argparse
 import base64
+from contextlib import ExitStack
+from datetime import datetime
 import errno
 import fcntl
 import grp
@@ -31,11 +34,13 @@ import secrets
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
+from typing import NamedTuple
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import urlopen
 import uuid
@@ -57,6 +62,7 @@ AVAILABLE = TCP / 'tcp_available_congestion_control'
 BBR_CONF = Path('/etc/sysctl.d/99-genliks-bbr.conf')
 BBR_CONTENT = '# Managed by genliks\nnet.ipv4.tcp_congestion_control = bbr\n'
 REBOOT = Path('/run/reboot-required')
+CA_BUNDLE = Path('/etc/ssl/certs/ca-certificates.crt')
 SERVICE = """[Unit]
 Description=Genliks sing-box
 Wants=network-online.target
@@ -145,23 +151,29 @@ def configure_protocols(args):
     if args.protocols is None and sys.stdin.isatty():
         args.protocols = menu()
     args.protocols = selection(DEFAULT if args.protocols is None else args.protocols)
+    if warn_ip_certificate(args.host, args.protocols) and sys.stdin.isatty():
+        if not confirm('是否继续使用短期 IP 证书？按回车重新填写节点信息'):
+            return False
     if 'vless' in args.protocols:
         if args.reality_server is None and sys.stdin.isatty():
-            args.reality_server = input('请输入有权使用的其他 TLS 1.3 站点域名 > ').strip()
+            args.reality_server = input('请输入有权使用的其他 TLS 1.3 + HTTP/2 站点域名 > ').strip()
         args.reality_server = reality_server(args.host, args.reality_server)
     else:
         require(args.reality_server is None, '仅 VLESS 使用 --reality-server。')
-    show_ports(args.protocols)
+    return True
 
 
 def check_target(host, target):
     # Avoid a loop back to the public VLESS listener. Only check the configured HTTPS endpoint.
     def addresses(name):
-        return {item[4][0] for item in socket.getaddrinfo(name, 443, type=socket.SOCK_STREAM)}
+        try:
+            return {item[4][0] for item in socket.getaddrinfo(name, 443, type=socket.SOCK_STREAM)}
+        except socket.gaierror as exc:
+            raise ValueError(f'{name} 解析失败，请检查 DNS 记录。') from exc
 
     nodes = addresses(host)
     require(len(nodes) == 1, '要求一个直连公网 A 记录，暂不处理多地址或 AAAA。')
-    normalize(next(iter(nodes)))
+    print('节点公网 IPv4', normalize(next(iter(nodes))))
     if target:
         ips = addresses(target)
         require(ips and nodes.isdisjoint(ips) and all(ipaddress.ip_address(i).is_global for i in ips),
@@ -171,10 +183,39 @@ def check_target(host, target):
         ctx.set_alpn_protocols(['h2', 'http/1.1'])
         try:
             with socket.create_connection((target, 443), timeout=6) as sock:
-                with ctx.wrap_socket(sock, server_hostname=target):
-                    pass
+                with ctx.wrap_socket(sock, server_hostname=target) as tls:
+                    require(tls.selected_alpn_protocol() == 'h2', '握手站点未协商出 HTTP/2（h2）。')
+                    print('握手站点验证通过', target, tls.version(), 'HTTP/2')
         except OSError as exc:
             raise ValueError('握手站点无法完成受信的 TLS 1.3 连接，请检查站点、证书和系统时间。') from exc
+
+
+def collect_nodes(args):
+    print('── 第 1 步 · 节点信息与连通性检查 ──', flush=True)
+    while True:
+        try:
+            if args.host is None:
+                args.host = input('请输入节点域名或公网 IPv4（回车取消）> ').strip()
+                if not args.host:
+                    print('已取消安装，已完成的系统操作保留。')
+                    return False
+            args.host = normalize(args.host)
+            if not configure_protocols(args):
+                args.host = args.protocols = args.reality_server = None
+                continue
+            show_ports(args.protocols)
+            busy = unavailable_ports(args.protocols)
+            require(not busy, '端口不可用，请检查占用：' + '、'.join(busy))
+            check_target(args.host, args.reality_server)
+            return True
+        except ValueError as exc:
+            if not sys.stdin.isatty():
+                raise
+            print('节点检查失败：', exc)
+            if not confirm('是否重新填写节点信息？', default=True):
+                print('已取消安装，已完成的系统操作保留。')
+                return False
+            args.host = args.protocols = args.reality_server = None
 
 
 def new_settings(host, protocols, target=None):
@@ -229,6 +270,23 @@ def needs_certificate(protocols):
     return bool(set(protocols) & {'hysteria2', 'trojan'})
 
 
+def is_ipv4(host):
+    try:
+        ipaddress.IPv4Address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def warn_ip_certificate(host, protocols):
+    if not needs_certificate(protocols) or not is_ipv4(host):
+        return False
+    print('注意：使用公网 IPv4 部署 Hysteria2 或 Trojan 时，sing-box 将向 Let’s Encrypt '
+          '申请短期 IP 证书（约 6 天）。请保持服务运行且 80/TCP 公网可达以便自动续期，建议优先使用域名。',
+          file=sys.stderr, flush=True)
+    return True
+
+
 def build(settings):
     """Only the profiles generated here are exportable. A custom inbound is never guessed."""
     host, keys = settings['host'], settings['keys']
@@ -268,8 +326,9 @@ def build(settings):
         else:
             ib['tls'] = {'enabled': True, 'server_name': host, 'certificate_provider': 'shared'}
             ib['users'] = [{'password': key}]
-            client.update(password=key, sni=host)
-            opts = {'sni': host}
+            # IP certificates use the server address for verification, without a DNS SNI.
+            opts = {} if is_ipv4(host) else {'sni': host}
+            client.update(password=key, **opts)
             if p == 'trojan':
                 opts.update(security='tls', type='tcp')
             else:
@@ -277,7 +336,9 @@ def build(settings):
                                     'headers': {'Content-Type': 'text/html; charset=utf-8'},
                                     'content': '<!doctype html><title>Online</title><p>Online</p>'}
             suffix = '/' if p == 'hysteria2' else ''
-            link = f'{p}://{quote(key, safe="")}@{address}{suffix}?' + urlencode(opts)
+            link = f'{p}://{quote(key, safe="")}@{address}{suffix}'
+            if opts:
+                link += '?' + urlencode(opts)
         link += '#' + quote(name, safe='')
         server['inbounds'].append(ib)
         proxies.append(client)
@@ -418,13 +479,21 @@ def firewall_status():
     return '，'.join(states) or '未确认本机规则，请核对主机防火墙和云安全组'
 
 
-def report(protocols):
-    print('── VPS 环境检查 ──')
+def system_version():
     release = re.search(r'^PRETTY_NAME=(.+)$', read_status(Path('/etc/os-release')), re.M)
-    print('系统', release[1].strip('"') if release else platform.system(), platform.machine(), platform.release())
-    apt_status()
+    return release[1].strip('"') if release else platform.system()
+
+
+def time_sync_status():
     sync = probe('timedatectl', 'show', '-p', 'NTPSynchronized', '--value')
-    print('时间同步', {'yes': '已同步', 'no': '未同步'}.get(sync, '未知'))
+    return {'yes': '已同步', 'no': '未同步'}.get(sync, '未知')
+
+
+def report(protocols=None):
+    print('── VPS 环境检查 ──')
+    print('系统', system_version(), platform.machine(), platform.release())
+    apt_status()
+    print('时间同步', time_sync_status())
     print('防火墙', firewall_status())
     ssh = dict(re.findall(r'^(\w+) (\S+)', probe('sshd', '-T') or '', re.M))
     print('SSH 全局配置（连接匹配规则可能不同）', '密码', ssh.get('passwordauthentication', '未知'),
@@ -433,14 +502,14 @@ def report(protocols):
     available = read_status(AVAILABLE).split()
     print('TCP 拥塞控制', current or '未知', '· BBR',
           '已启用' if current == 'bbr' else '可用' if 'bbr' in available else '未加载或内核不支持')
-    if probe('systemctl', 'is-active', UNIT.name) == 'active':
-        print('genliks 服务运行中，正在使用的节点端口会显示为占用。')
-    busy = unavailable_ports(protocols)
-    print('端口检查', '、'.join(busy) + ' 已占用或无权绑定' if busy else '所选端口均可绑定')
+    if protocols is not None:
+        if probe('systemctl', 'is-active', UNIT.name) == 'active':
+            print('genliks 服务运行中，正在使用的节点端口会显示为占用。')
+        busy = unavailable_ports(protocols)
+        print('端口检查', '、'.join(busy) + ' 已占用或无权绑定' if busy else '所选端口均可绑定')
     if REBOOT.exists():
         print('系统提示需要重启，请安排维护时间。')
     print('检查仅供参考，无法验证镜像可信度或公网可达性。', flush=True)
-    return busy
 
 
 def apt(*args, unattended=False):
@@ -459,8 +528,26 @@ def update_system():
         options.extend(['-y', '-o', 'Dpkg::Options::=--force-confold'])
     apt(*options, 'upgrade', unattended=unattended)
     print('系统软件包升级命令已完成。此操作不会更新独立安装的 sing-box。')
-    if REBOOT.exists():
-        print('系统提示需要重启。请自行安排重启，脚本不会重启主机。')
+
+
+def missing_dependencies():
+    packages = []
+    if not CA_BUNDLE.is_file() or not CA_BUNDLE.stat().st_size:
+        packages.append('ca-certificates')
+    if not shutil.which('openssl'):
+        packages.append('openssl')
+    return packages
+
+
+def ensure_dependencies(index_updated):
+    packages = missing_dependencies()
+    if packages:
+        print('正在补齐部署依赖', ', '.join(packages), flush=True)
+        if not index_updated:
+            apt('-o', 'APT::Update::Error-Mode=any', 'update')
+        apt('install', '--no-install-recommends', '--no-remove', '-y', *packages, unattended=True)
+        remaining = missing_dependencies()
+        require(not remaining, '部署依赖仍不可用，请检查：' + '、'.join(remaining))
 
 
 def enable_bbr():
@@ -504,32 +591,57 @@ def confirm(question, default=False):
         print('请输入 y 或 n。')
 
 
+def preparation_summary(updated, bbr_failed, reboot):
+    current = read_status(CONGESTION)
+    if current == 'bbr':
+        bbr = '已启用' if bbr_failed else '✓ 已启用'
+    else:
+        bbr = f'未启用（当前 {current}）' if current else '未知'
+    if bbr_failed:
+        bbr += '，本次设置失败'
+    missing = missing_dependencies()
+    sync = time_sync_status()
+    print('\n──────── 系统准备状态汇总 ────────')
+    print('系统版本    ', system_version())
+    print('系统更新    ', '✓ 已完成' if updated else '本次已跳过')
+    print('TCP BBR     ', bbr)
+    print('OpenSSL     ', '未找到' if 'openssl' in missing else '✓ 已安装')
+    print('根证书      ', '缺失或为空' if 'ca-certificates' in missing else '✓ 已就绪')
+    print('时间同步    ', '✓ 已同步' if sync == '已同步' else sync)
+    print('需要重启    ', '是' if reboot else '未检测到重启标记')
+    print('──────────────────────────────────\n', flush=True)
+
+
 def prepare(args):
     installing = args.action == 'install'
-    busy = report(args.protocols)
     if installing:
-        require(not busy, '端口不可用，请先检查占用：' + '、'.join(busy))
+        print('── 第 0 步 · 系统准备 ──', flush=True)
+    report(None if installing else args.protocols)
     interactive = sys.stdin.isatty() and not (args.update or args.bbr)
     update = args.update or (interactive and confirm('是否更新系统软件包？可能重启部分服务'))
-    bbr = args.bbr or (interactive and confirm('是否为全机新 TCP 连接启用并持久化 BBR？'))
     if update:
         update_system()
+    bbr = args.bbr or (interactive and confirm('是否为全机新 TCP 连接启用并持久化 BBR？'))
+    bbr_failed = False
     if bbr:
         try:
             enable_bbr()
         except (ValueError, OSError) as exc:
             if not installing:
                 raise
+            bbr_failed = True
             print(f'警告：BBR 设置失败，继续安装节点。{exc}', file=sys.stderr)
-    if interactive and installing and not confirm('是否继续安装节点？', default=True):
-        print('已取消节点安装。已完成的系统操作保留。')
-        return False
     if installing:
-        ca = Path('/etc/ssl/certs/ca-certificates.crt')
-        if not ca.is_file() or not ca.stat().st_size:
-            if not update:
-                apt('-o', 'APT::Update::Error-Mode=any', 'update')
-            apt('install', '--no-install-recommends', '-y', 'ca-certificates', unattended=True)
+        ensure_dependencies(update)
+    reboot = REBOOT.exists()
+    preparation_summary(update, bbr_failed, reboot)
+    if installing and reboot:
+        print('系统提示需要重启。建议先重启 VPS，再继续建节点。脚本不会自动重启。', flush=True)
+        if sys.stdin.isatty() and not confirm('是否暂不重启，直接继续安装？'):
+            print('已暂停，请手动重启后重新运行安装命令。')
+            return False
+    elif update and reboot:
+        print('系统提示需要重启。请自行安排重启，脚本不会重启主机。')
     if not installing and not (update or bbr):
         print('未更改系统。如需执行操作，请添加 --update 或 --bbr。')
     return True
@@ -566,6 +678,134 @@ def check_config(root):
                    cwd=private, check=True)
 
 
+def acme_asset(host, extension):
+    # CertMagic writes the cache as the service user. Never follow links inside it as root.
+    state = STATE.resolve()
+    require(state in (STATE, PRIVATE_STATE) and normalize(host) == host, '证书缓存路径异常。')
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        parent = None
+        for name in (state, 'acme', 'certificates', 'acme-v02.api.letsencrypt.org-directory', host):
+            parent = os.open(name, flags | os.O_DIRECTORY, dir_fd=parent)
+            stack.callback(os.close, parent)
+        fd = os.open(host + extension, flags | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, 'rb') as f:
+            require(stat.S_ISREG(os.fstat(fd).st_mode), '证书缓存文件类型异常。')
+            data = f.read(1024 * 1024 + 1)
+            require(len(data) <= 1024 * 1024, '证书缓存文件过大。')
+            return data
+
+
+class Certificate(NamedTuple):
+    start: int
+    end: int
+    identifier: str
+    problem: str
+
+
+def ari_identifier(details):
+    # The ACME renewal identifier uses the DER integer, including a possible sign byte.
+    aki = re.search(r'Authority Key Identifier:\s*(?:keyid:)?([0-9a-fA-F:]+)', details)
+    serial = re.search(r'^serial=([0-9a-fA-F]+)$', details, re.M)
+    if not aki or not serial:
+        return ''
+    try:
+        key = bytes.fromhex(aki[1].replace(':', ''))
+        number = bytes.fromhex(serial[1])
+    except ValueError:
+        return ''
+    if number[0] & 0x80:
+        number = b'\x00' + number
+    return '.'.join(base64.urlsafe_b64encode(v).decode().rstrip('=') for v in (key, number))
+
+
+def renewal_time(host, cert):
+    # Optional CertMagic/acmez data. Never attribute a stale schedule to a new leaf.
+    if not cert.identifier:
+        return None
+    try:
+        info = json.loads(acme_asset(host, '.json'))['issuer_data']['renewal_info']
+        if info['_uniqueIdentifier'] != cert.identifier:
+            return None
+        selected = datetime.fromisoformat(info['_selectedTime'].replace('Z', '+00:00'))
+        if selected.tzinfo and cert.start < selected.timestamp() < cert.end:
+            return selected.timestamp()
+    except (KeyError, TypeError, AttributeError, ValueError, OSError, OverflowError, RecursionError):
+        pass
+    return None
+
+
+def inspect_certificate(host):
+    try:
+        pem = acme_asset(host, '.crt')
+    except FileNotFoundError as exc:
+        raise ValueError('未找到当前节点的 ACME 证书缓存。') from exc
+    result = subprocess.run(['openssl', 'x509', '-noout', '-dates', '-serial', '-ext',
+                             'authorityKeyIdentifier'], input=pem, capture_output=True, timeout=5)
+    details = result.stdout.decode('ascii', errors='replace')
+    fields = dict(re.findall(r'^not(Before|After)=(.+)$', details, re.M))
+    require(not result.returncode and len(fields) == 2, '无法解析当前节点的证书。')
+    start, end = (ssl.cert_time_to_seconds(fields[key]) for key in ('Before', 'After'))
+    now = time.time()
+    problem = ''
+    if now < start:
+        problem = '尚未生效，请检查系统时间'
+    elif now >= end:
+        problem = '已过期'
+    else:
+        # Use the same public PEM snapshot for the leaf and the intermediate chain.
+        with tempfile.TemporaryFile() as chain:
+            chain.write(pem)
+            chain.seek(0)
+            verify = subprocess.run(['openssl', 'verify', '-purpose', 'sslserver', '-CAfile',
+                                     str(CA_BUNDLE), '-untrusted', f'/dev/fd/{chain.fileno()}',
+                                     '-verify_ip' if is_ipv4(host) else '-verify_hostname', host],
+                                    input=pem, capture_output=True, pass_fds=(chain.fileno(),), timeout=5)
+        if verify.returncode:
+            problem = '证书链或节点地址验证失败'
+    return Certificate(start, end, ari_identifier(details), problem)
+
+
+def utc(timestamp):
+    return time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(timestamp))
+
+
+def certificate_report(host, cert, active):
+    now = time.time()
+    remaining = cert.end - now
+    minutes = max(0, int(remaining // 60))
+    days, minutes = divmod(minutes, 1440)
+    hours, minutes = divmod(minutes, 60)
+    plan = renewal_time(host, cert)
+    print('── 本机 ACME 证书 ·', host, '──')
+    print('证书状态', cert.problem or '有效', '· 到期时间', utc(cert.end))
+    print('剩余有效期', f'{days} 天 {hours} 小时 {minutes} 分钟')
+    print('自动续期', '由运行中的 sing-box 管理' if active else '未确认服务运行，自动续期可能中断')
+    print('计划续期', utc(plan) if plan is not None else '未查到匹配的 ACME 续期计划')
+    soon = remaining <= min(7 * 86400, (cert.end - cert.start) / 3)
+    overdue = plan is not None and plan <= now
+    if overdue:
+        print('已到计划时间，缓存中仍为原证书。')
+    if soon and not cert.problem:
+        print('证书临近到期，请留意续期结果。')
+    if cert.problem or not active or soon or overdue:
+        print('请核对系统时间、80/TCP 公网可达性及 journalctl -u genliks 的续期日志。')
+        return 1 if cert.problem or not active else 2
+    return 0
+
+
+def check_certificate():
+    require(os.geteuid() == 0, '检查证书需要 root。')
+    require(ROOT.is_dir(), '未发现本脚本的安装目录。')
+    settings, _ = load_managed()
+    if not needs_certificate(settings['keys']):
+        print('当前协议组合无需申请本机 ACME 证书。')
+        return 0
+    host = settings['host']
+    active = probe('systemctl', 'is-active', UNIT.name) == 'active'
+    return certificate_report(host, inspect_certificate(host), active)
+
+
 def ready(settings):
     host, protocols = settings['host'], settings['keys']
     context = ssl.create_default_context()
@@ -582,9 +822,6 @@ def ready(settings):
                     if p == 'trojan':
                         with context.wrap_socket(sock, server_hostname=host):
                             pass
-            if 'hysteria2' in protocols and 'trojan' not in protocols:
-                if not any((STATE / 'acme/certificates').rglob(host + '.crt')):
-                    raise OSError('等待 Hysteria2 证书文件')
             for port, net in endpoints(protocols):
                 if net == 'udp':
                     with socket.socket(type=socket.SOCK_DGRAM) as probe:
@@ -595,8 +832,12 @@ def ready(settings):
                                 raise
                         else:
                             raise OSError(f'{port}/udp 尚未监听')
-            return
-        except OSError as exc:
+            if needs_certificate(protocols):
+                cert = inspect_certificate(host)
+                require(not cert.problem, cert.problem)
+                return cert
+            return None
+        except (OSError, ValueError) as exc:
             reason = str(exc)
             time.sleep(2)
     raise RuntimeError(f'本机检查超时（{reason}）。请检查端口、DNS、证书、系统时间和 journalctl -u genliks。')
@@ -615,7 +856,7 @@ def load_managed():
 
 def create_installation(args):
     require(not any(os.path.lexists(path) for path in
-                    (ROOT, UNIT, '/var/lib/genliks', '/var/lib/private/genliks')),
+                    (ROOT, UNIT, STATE, PRIVATE_STATE)),
             '发现同名文件或状态目录，停止安装。')
     require(control('show', '--property=LoadState', '--value', UNIT.name, check=False).stdout.strip()
             == 'not-found', '服务名称已被使用或无法访问 systemd。')
@@ -625,11 +866,22 @@ def create_installation(args):
         except KeyError:
             continue
         raise ValueError('系统已有同名用户或组，停止安装。')
-    configure_protocols(args)
-    if not prepare(args):
+    # Reject incomplete automation before performing any package upgrades.
+    if not sys.stdin.isatty():
+        require(args.host is not None, '非交互安装请提供节点域名或公网 IPv4。')
+        protocols = selection(DEFAULT if args.protocols is None else args.protocols)
+        if 'vless' in protocols:
+            reality_server(args.host, args.reality_server)
+        else:
+            require(args.reality_server is None, '仅 VLESS 使用 --reality-server。')
+    if not prepare(args) or not collect_nodes(args):
         return False
-    check_target(args.host, args.reality_server)
-    # A package upgrade may have started a new listener during preparation.
+    print('── 第 2 步 · 确认并部署 ──', flush=True)
+    print('节点地址', args.host, '· 协议', ', '.join('ss2022' if p == 'ss' else p for p in args.protocols))
+    if sys.stdin.isatty() and not confirm('是否继续安装节点？', default=True):
+        print('已取消节点安装。已完成的系统操作保留。')
+        return False
+    # Ports may have been taken while the user reviewed the installation.
     busy = unavailable_ports(args.protocols)
     require(not busy, '安装前端口状态已改变，请检查占用：' + '、'.join(busy))
     if not ROOT.parent.exists():
@@ -743,10 +995,13 @@ def manage(args):
         settings, files = load_managed()
         if args.action == 'install':
             protocols = selection(args.protocols) if isinstance(args.protocols, str) else args.protocols
-            require(settings['host'] == args.host and (protocols is None or list(settings['keys']) == protocols)
+            require((args.host is None or settings['host'] == args.host)
+                    and (protocols is None or list(settings['keys']) == protocols)
                     and (args.reality_server is None or
                          settings.get('reality', {}).get('server') == normalize(args.reality_server)),
                     '参数和已有安装不同，已保留原配置及密钥。全新安装请先使用 uninstall。')
+            if args.host is None:
+                print('已检测到已有安装，复用原配置和密钥。节点地址', settings['host'])
         check_config(ROOT)
         if args.action == 'install':
             control('daemon-reload')
@@ -756,7 +1011,7 @@ def manage(args):
                     control('start', UNIT.name)
                 if needs_certificate(settings['keys']):
                     print('等待本机监听和证书，首次签发最长等待 150 秒。', flush=True)
-                ready(settings)
+                cert = ready(settings)
                 control('enable', UNIT.name)
             except BaseException:
                 if not active:
@@ -764,7 +1019,9 @@ def manage(args):
                 print('保留已有凭据及证书状态。排查后可用相同参数重试。', file=sys.stderr)
                 raise
         else:
-            ready(settings)
+            cert = ready(settings)
+        if cert is not None:
+            certificate_report(settings['host'], cert, active=True)
         export_files(ROOT / 'private', files)
         print('本机检查完成。仍需从外部网络逐项验证防火墙、UDP 和实际客户端。')
 
@@ -776,11 +1033,13 @@ def main():
                 'render': '离线输出到新目录', 'install': '部署到全新 systemd VPS'}
     for cmd, description in commands.items():
         item = sub.add_parser(cmd, help=description, description=description, allow_abbrev=False)
-        if cmd in ('install', 'render'):
+        if cmd == 'install':
+            item.add_argument('host', nargs='?', help='独立域名或公网 IPv4，首次交互安装可在系统准备后填写')
+        elif cmd == 'render':
             item.add_argument('host', help='独立域名或公网 IPv4')
         item.add_argument('--protocols', help='vless,hysteria2,ss2022,trojan 中任选，默认 vless,hysteria2')
         if cmd in ('render', 'install'):
-            item.add_argument('--reality-server', help='VLESS 的 TLS 1.3 握手站点域名（须有使用授权）')
+            item.add_argument('--reality-server', help='VLESS 的 TLS 1.3 + HTTP/2 握手站点域名（须有使用授权）')
         if cmd in ('prepare', 'install'):
             item.add_argument('--update', action='store_true', help='升级系统软件包，非交互时自动确认')
             item.add_argument('--bbr', action='store_true', help='启用并持久化全机 TCP BBR')
@@ -789,20 +1048,26 @@ def main():
         if cmd == 'install':
             item.add_argument('--archive', type=Path, help='使用本地官方 tar.gz，仍校验 SHA-256')
     sub.add_parser('export', help='检查已部署的本机服务并重新导出，不换密钥')
+    sub.add_parser('cert', help='只读检查节点证书有效期和自动续期状态')
     remove = sub.add_parser('uninstall', help='删除本脚本安装的全部节点及证书，需输入 DELETE', allow_abbrev=False)
     remove.add_argument('--dry-run', action='store_true', help='只列出删除范围')
     args = parser.parse_args()
-    if args.action in ('render', 'install'):
+    if args.action in ('render', 'install') and args.host is not None:
         args.host = normalize(args.host)
-    if args.action in ('check', 'prepare'):
+    if args.action == 'check' or (args.action == 'prepare' and args.protocols is not None):
         args.protocols = selection(DEFAULT if args.protocols is None else args.protocols)
         show_ports(args.protocols, check=True)
     if args.action == 'check':
         report(args.protocols)
+        if os.geteuid() == 0 and ROOT.is_dir():
+            check_certificate()
+    elif args.action == 'cert':
+        sys.exit(check_certificate())
     elif args.action == 'render':
         args.protocols = selection(DEFAULT if args.protocols is None else args.protocols)
         if 'vless' not in args.protocols:
             require(args.reality_server is None, '仅 VLESS 使用 --reality-server。')
+        warn_ip_certificate(args.host, args.protocols)
         show_ports(args.protocols)
         files = stage(args.directory, new_settings(args.host, args.protocols, args.reality_server))
         export_files(args.directory, files)
