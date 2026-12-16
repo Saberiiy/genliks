@@ -15,7 +15,7 @@ main() {
   set -euo pipefail
   export PATH=/usr/sbin:/usr/bin:/sbin:/bin
   local repo=https://github.com/Saberiiy/genliks.git
-  local revision host
+  local revision
   if [[ ! -t 0 || $# != 0 ]]; then
     echo '请在交互式 Bash 终端中运行，不要传参数或使用 curl | bash。' >&2
     return 1
@@ -43,16 +43,7 @@ main() {
   bash -n genliks.sh
   echo "genliks.sh 已核对，使用 main 提交 ${revision:0:12}。"
 
-  read -r -p '请输入节点域名或公网 IPv4（回车取消）> ' host
-  if [[ -z $host ]]; then
-    echo '已取消安装。'
-    return 0
-  fi
-  if [[ $host == -* ]]; then
-    echo '请输入节点地址，不能填写命令选项。' >&2
-    return 1
-  fi
-  as_root bash "$checkout/genliks.sh" install "$host"
+  as_root bash "$checkout/genliks.sh" install
 }
 
 main "$@"

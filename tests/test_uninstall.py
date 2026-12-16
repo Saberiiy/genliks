@@ -48,6 +48,34 @@ class ProtocolTests(unittest.TestCase):
                     app.check_target('node.example', 'site.example')
                 connect.assert_not_called()
 
+    def test_target_requires_trusted_tls13_with_h2(self):
+        answers = {'node.example': '93.184.216.33', 'site.example': '93.184.216.34'}
+
+        def resolve(host, port, **kwargs):
+            return [(0, 0, 0, '', (answers[host], port))]
+
+        with patch.object(app.socket, 'getaddrinfo', side_effect=resolve), \
+                patch.object(app.socket, 'create_connection'), \
+                patch.object(app.ssl, 'create_default_context') as context, \
+                contextlib.redirect_stdout(io.StringIO()):
+            ctx = context.return_value
+            tls = ctx.wrap_socket.return_value.__enter__.return_value
+            for negotiated in ('http/1.1', None):
+                tls.selected_alpn_protocol.return_value = negotiated
+                with self.assertRaisesRegex(ValueError, 'HTTP/2'):
+                    app.check_target('node.example', 'site.example')
+            tls.selected_alpn_protocol.return_value = 'h2'
+            app.check_target('node.example', 'site.example')
+            self.assertEqual(ctx.minimum_version, app.ssl.TLSVersion.TLSv1_3)
+            self.assertEqual(ctx.wrap_socket.call_args.kwargs['server_hostname'], 'site.example')
+
+    def test_bad_dns_stops_before_connection(self):
+        with patch.object(app.socket, 'getaddrinfo', side_effect=app.socket.gaierror), \
+                patch.object(app.socket, 'create_connection') as connect:
+            with self.assertRaisesRegex(ValueError, 'DNS'):
+                app.check_target('node.example', 'site.example')
+            connect.assert_not_called()
+
 
 class UninstallTests(unittest.TestCase):
     def setUp(self):

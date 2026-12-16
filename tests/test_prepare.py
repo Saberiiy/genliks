@@ -21,8 +21,9 @@ class MaintenanceTests(unittest.TestCase):
         self.output = self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         self.stack.enter_context(contextlib.redirect_stderr(self.output))
         directory = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
-        for key in ('CONGESTION', 'AVAILABLE', 'BBR_CONF', 'REBOOT'):
+        for key in ('CONGESTION', 'AVAILABLE', 'BBR_CONF', 'REBOOT', 'CA_BUNDLE'):
             self.stack.enter_context(patch.object(app, key, directory / key))
+        app.CA_BUNDLE.write_text('test')
         app.CONGESTION.write_text('cubic\n')
         app.AVAILABLE.write_text('reno cubic bbr\n')
         self.run_command = self.stack.enter_context(patch.object(app.subprocess, 'run'))
@@ -95,19 +96,21 @@ class MaintenanceTests(unittest.TestCase):
     def test_noninteractive_defaults_are_read_only(self, report):
         with patch('builtins.input', side_effect=AssertionError('unexpected prompt')):
             self.assertTrue(app.prepare(self.args))
-        report.assert_called_once_with(['ss'])
+        report.assert_called_once_with(None)
         self.run_command.assert_not_called()
         self.assertFalse(app.BBR_CONF.exists())
 
     @patch.object(app, 'report', return_value=[])
-    def test_prompt_defaults_and_cancel(self, report):
+    def test_prompt_defaults_and_reboot_pause(self, report):
         self.tty.return_value = True
-        with patch('builtins.input', side_effect=['', '', '']):
+        with patch('builtins.input', side_effect=['', '']):
             self.assertTrue(app.prepare(self.args))
         self.run_command.assert_not_called()
         self.assertFalse(app.BBR_CONF.exists())
-        with patch('builtins.input', side_effect=['n', 'y', 'n']):
+        app.REBOOT.touch()
+        with patch('builtins.input', side_effect=['n', 'y', '']):
             self.assertFalse(app.prepare(self.args))
+        self.assertIn('已暂停', self.output.getvalue())
         self.assertTrue(app.BBR_CONF.exists())
         self.run_command.assert_not_called()
 
@@ -135,7 +138,8 @@ class MaintenanceTests(unittest.TestCase):
         self.assertIn('需要重启', self.output.getvalue())
         self.assertFalse(app.BBR_CONF.exists())
         self.tty.return_value = True
-        app.prepare(self.args)
+        with patch('builtins.input', return_value='y'):
+            self.assertTrue(app.prepare(self.args))
         self.assertNotIn('-y', self.run_command.call_args.args[0])
 
     @patch.object(app, 'report', return_value=[])
@@ -147,14 +151,32 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(self.run_command.call_count, 1)
         self.assertFalse(app.BBR_CONF.exists())
 
-    @patch.object(app, 'report', return_value=['8388/tcp'])
-    def test_busy_port_blocks_install_but_not_preparation(self, report):
+    @patch.object(app, 'probe', return_value=None)
+    @patch.object(app, 'unavailable_ports', return_value=['8388/tcp'])
+    def test_no_node_ports_during_system_preparation(self, ports, probe):
         self.args.bbr = True
-        with self.assertRaisesRegex(ValueError, '8388/tcp'):
-            app.prepare(self.args)
-        self.assertFalse(app.BBR_CONF.exists())
-        self.args.action = 'prepare'
         self.assertTrue(app.prepare(self.args))
+        ports.assert_not_called()
+        self.assertNotIn('端口检查', self.output.getvalue())
+        self.assertTrue(app.BBR_CONF.exists())
+
+    def test_dependencies_refreshed_once_and_checked_after_install(self):
+        for refreshed in (False, True):
+            with self.subTest(refreshed=refreshed):
+                app.CA_BUNDLE.unlink()
+                self.run_command.reset_mock()
+
+                def install(command, **kwargs):
+                    if 'install' in command:
+                        app.CA_BUNDLE.write_text('installed')
+
+                self.run_command.side_effect = install
+                with patch.object(app.shutil, 'which', side_effect=[None, '/usr/bin/openssl']):
+                    app.ensure_dependencies(refreshed)
+                self.assertEqual(self.run_command.call_count, 1 if refreshed else 2)
+                self.assertEqual(self.run_command.call_args.args[0][-2:], ['ca-certificates', 'openssl'])
+        with patch.object(app.shutil, 'which', return_value=None), self.assertRaisesRegex(ValueError, 'openssl'):
+            app.ensure_dependencies(True)
 
     @patch.object(app, 'report', return_value=[])
     def test_bbr_failure_reported_when_optional(self, report):
@@ -194,6 +216,88 @@ class MaintenanceTests(unittest.TestCase):
             self.assertNotIn(text, result)
         self.assertIn('未知', result)
         self.run_command.assert_not_called()
+
+
+class InstallationFlowTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.output = self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        self.tty = self.stack.enter_context(patch.object(app.sys.stdin, 'isatty', return_value=True))
+        directory = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        for name in ('ROOT', 'UNIT', 'STATE', 'PRIVATE_STATE', 'REBOOT'):
+            self.stack.enter_context(patch.object(app, name, directory / name))
+        self.stack.enter_context(patch.object(app.pwd, 'getpwnam', side_effect=KeyError))
+        self.stack.enter_context(patch.object(app.grp, 'getgrnam', side_effect=KeyError))
+        self.stack.enter_context(patch.object(app, 'control')).return_value.stdout = 'not-found'
+        self.args = types.SimpleNamespace(action='install', host=None, protocols=None, reality_server=None,
+                                          update=False, bbr=False, archive=None)
+        self.events = []
+        for name in ('report', 'update_system', 'enable_bbr', 'ensure_dependencies', 'check_target',
+                     'new_settings', 'binary'):
+            self.stack.enter_context(patch.object(app, name,
+                                     side_effect=lambda *args, event=name: self.events.append(event)))
+        self.ports = self.stack.enter_context(patch.object(app, 'unavailable_ports', return_value=[]))
+
+    def test_upgrade_before_node_prompts_then_check_before_confirmation(self):
+        answers = iter(['y', 'y', 'node.example', '', 'site.example', 'n'])
+
+        def answer(prompt):
+            self.events.append(prompt.split('（')[0].split(' [')[0].split(' >')[0])
+            return next(answers)
+
+        with patch('builtins.input', side_effect=answer):
+            self.assertFalse(app.create_installation(self.args))
+        self.assertEqual(self.events, [
+            'report', '是否更新系统软件包？可能重启部分服务', 'update_system',
+            '是否为全机新 TCP 连接启用并持久化 BBR？', 'enable_bbr', 'ensure_dependencies',
+            '请输入节点域名或公网 IPv4', '输入编号', '请输入有权使用的其他 TLS 1.3 + HTTP/2 站点域名',
+            'check_target', '是否继续安装节点？'])
+        self.ports.assert_called_once_with(['vless', 'hysteria2'])
+        self.assertFalse(app.ROOT.exists())
+
+    def test_bad_input_and_busy_port_retry_only_node_step(self):
+        self.ports.side_effect = [['443/tcp'], []]
+        answers = ['n', 'n', '--update', 'y', 'node.example', '5', 'site.example', 'y',
+                   'node.example', '7', 'n']
+        with patch('builtins.input', side_effect=answers):
+            self.assertFalse(app.create_installation(self.args))
+        self.assertEqual(self.events, ['report', 'ensure_dependencies', 'check_target'])
+        self.assertEqual(self.args.protocols, ['ss'])
+        self.assertIsNone(self.args.reality_server)
+        self.assertIn('443/tcp', self.output.getvalue())
+
+    def test_empty_host_stops_after_preparation(self):
+        with patch('builtins.input', side_effect=['n', 'n', '']):
+            self.assertFalse(app.create_installation(self.args))
+        self.ports.assert_not_called()
+        self.assertEqual(self.events, ['report', 'ensure_dependencies'])
+
+    def test_reboot_prompt_precedes_host(self):
+        def upgrade():
+            app.REBOOT.touch()
+        with patch.object(app, 'update_system', side_effect=upgrade), \
+                patch('builtins.input', side_effect=['y', 'n', '']):
+            self.assertFalse(app.create_installation(self.args))
+        self.ports.assert_not_called()
+        self.assertNotIn('第 1 步', self.output.getvalue())
+        self.assertIn('已暂停', self.output.getvalue())
+
+    def test_noninteractive_missing_parameters_do_not_upgrade(self):
+        self.tty.return_value = False
+        self.args.update = True
+        for host in (None, 'node.example'):
+            self.args.host = host
+            with self.assertRaises(ValueError):
+                app.create_installation(self.args)
+        self.assertFalse(self.events)
+
+    def test_port_taken_during_confirmation_prevents_key_generation(self):
+        self.ports.side_effect = [[], ['8388/udp']]
+        with patch('builtins.input', side_effect=['n', 'n', 'node.example', '7', 'y']), \
+                self.assertRaisesRegex(ValueError, '8388/udp'):
+            app.create_installation(self.args)
+        self.assertNotIn('new_settings', self.events)
 
 
 if __name__ == '__main__':
