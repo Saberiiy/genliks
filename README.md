@@ -2,13 +2,27 @@
 
 在 Debian 或 Ubuntu VPS 上，用一个脚本安装 sing-box 并导出小火箭和 Mihomo 客户端配置。默认创建 **VLESS + TCP + Vision + REALITY** 和 **Hysteria2**。SS-2022、Trojan 在菜单中可选。新安装不再提供 VMess、普通 VLESS + TLS 或传统 Shadowsocks。
 
-## 先准备好两个地址
+## 新 VPS 一行启动
+
+用 root 或可用 sudo 的账号登录 Debian / Ubuntu，在有 curl 和根证书的 Bash 终端里执行下面一行。可以先[查看启动脚本](https://github.com/Saberiiy/genliks/blob/f87d84095d336835bd7eb93a9faff028ea6185f8/go)，确认信任后再运行。
+
+```bash
+bash <(curl -fsSL https://github.com/Saberiiy/genliks/raw/f87d84095d33/go)
+```
+
+1. 缺少 Git 时，启动脚本会通过 APT 安装 Git 和根证书。随后在私有临时目录执行 `git clone`，检出固定版本 `ab36142235c1`，校验 `genliks.sh` 的 SHA-256。下载或校验失败会停止。
+2. 输入节点域名，留空回车取消。首次安装按回车选择默认双节点，再填写独立的 REALITY 握手站点。按提示选择系统更新、BBR 并确认安装。
+3. 退出时清理临时仓库。已安装的程序和配置保存在 `/opt/genliks`。短命令不会自动卸载旧节点。需要手动检查、导出或卸载时，按下文单独下载并保留管理脚本。
+
+请不要在命令前加 `sudo` 或改成 `curl | bash`。启动脚本会按需调用 sudo，并为交互菜单保留终端输入。短命令直接运行 GitHub 返回的启动脚本，下面的手动方式可以在执行前独立核对安装脚本的校验值。
+
+## 准备节点和握手站点
 
 - **节点地址**（示例 `node.example.com`）由客户端连接。默认组合请使用一个直连 VPS 公网 IPv4 的独立域名，只保留一条 A 记录。不要开启 CDN 代理或使用多地址、AAAA 和公网端口映射。
 - **REALITY 握手站点**（示例 `site.example.net`）仅在选择 VLESS 时需要。请填写你有权使用的另一个 HTTPS 站点的域名。它需要支持 TLS 1.3，能从这台 VPS 访问 443/TCP，证书受信且解析到不同的公网地址。只填域名，不带协议、路径或端口。脚本会验证站点连接，不会自动选择第三方网站。
 - 使用支持 systemd 249 或更新版本的 x86_64 或 arm64 系统，确认时间同步，按[所选协议](#协议和端口)放行云安全组和本机防火墙。默认组合使用 **80/TCP、443/TCP 和 443/UDP**。单独使用 REALITY 或 SS-2022 可以把节点地址填成公网 IPv4，无需给节点申请证书。
 
-## 下载当前版本
+## 手动下载管理脚本
 
 在 VPS 上用自己的私有目录操作。下文的 `sudo` 在以 root 登录时可以省略。脚本使用系统 Python 3 和 OpenSSL，首次安装缺 Python 3 或根证书时会尝试通过 APT 补装。安装前核对软件源和脚本内容。
 
