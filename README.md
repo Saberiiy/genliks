@@ -128,7 +128,9 @@ Hysteria2 和 Trojan 共用 sing-box 管理的证书。请持续保留 80/TCP �
 
 使用公网 IPv4 地址搭配 Hysteria2 或 Trojan 时，[sing-box 1.14.9](https://github.com/SagerNet/sing-box/blob/v1.14.9/service/acme/service.go#L123-L126) 会自动选择 Let's Encrypt 的 `shortlived` 配置。IP 证书有效期约 6 天，具体以签发结果为准。首次交互安装会额外询问是否继续，回车返回第 1 步重填，输入 `y` 接受。非交互安装和离线预览只显示提醒。仅用 REALITY 或 SS-2022 时无需申请这张证书。
 
-安装和导出成功时会显示证书摘要。已安装节点的 VPS 也可运行 `sudo bash ./genliks.sh check` 查看，或用下面的命令单独检查。请先按上文下载管理脚本。
+安装和导出成功时会显示证书摘要。以 root 身份运行 `sudo bash ./genliks.sh check` 时，若检测到安装目录，脚本会在环境报告后附带检查证书。遇到旧版节点、尚未签发的证书或配置不一致时，会向标准错误输出“证书检查跳过”和原因。环境检查完成后仍返回 `0`，这不代表证书有效。
+
+需要根据退出码判断证书状态时，请先按上文下载管理脚本，再单独运行 `cert`。
 
 ```bash
 sudo bash ./genliks.sh cert

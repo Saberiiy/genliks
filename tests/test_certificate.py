@@ -52,6 +52,82 @@ class PromptTests(unittest.TestCase):
         self.assertEqual(self.output.getvalue().count('约 6 天'), 2)
 
 
+class CertificateCommandTests(unittest.TestCase):
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        stack.enter_context(patch.object(app, 'ROOT', root))
+        stack.enter_context(patch.object(app, 'UNIT', root / 'genliks.service'))
+        stack.enter_context(patch.object(app, 'STATE', root / 'state'))
+        stack.enter_context(patch.object(app.os, 'geteuid', return_value=0))
+        stack.enter_context(patch.object(app, 'probe', return_value=None))
+        self.report = stack.enter_context(patch.object(app, 'report'))
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        self.warning = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+        app.UNIT.write_text(app.SERVICE)
+        self.settings = app.new_settings(HOST, ['trojan'])
+        self.private = root / 'private'
+        app.stage(self.private, self.settings)
+
+    def command(self, action):
+        with patch.object(app.sys, 'argv', ['genliks.sh', action]):
+            app.main()
+
+    def assert_skipped(self, reason, error=ValueError):
+        self.command('check')
+        self.report.assert_called_once()
+        self.assertIn('证书检查跳过', self.warning.getvalue())
+        self.assertIn(reason, self.warning.getvalue())
+        self.assertNotIn(self.settings['keys']['trojan'], self.warning.getvalue())
+        with self.assertRaises(error):
+            self.command('cert')
+
+    def test_old_installation(self):
+        (self.private / 'settings.json').write_text(json.dumps(dict(self.settings, schema=1)))
+        self.assert_skipped('旧版节点')
+
+    def test_first_certificate_not_yet_issued(self):
+        self.assert_skipped('未找到当前节点的 ACME 证书')
+
+    def test_modified_server_config(self):
+        (self.private / 'server.json').write_text('{}')
+        self.assert_skipped('服务端配置已被修改')
+
+    def test_missing_file(self):
+        (self.private / 'settings.json').unlink()
+        self.assert_skipped('settings.json', FileNotFoundError)
+
+    def test_incomplete_settings(self):
+        (self.private / 'settings.json').write_text('{}')
+        self.assert_skipped('节点配置', KeyError)
+
+    def test_truncated_settings(self):
+        (self.private / 'settings.json').write_text('{"host":')
+        self.assert_skipped('节点配置', json.JSONDecodeError)
+
+    def test_openssl_timeout(self):
+        timeout = subprocess.TimeoutExpired(['openssl', 'x509'], 5)
+        with patch.object(app, 'inspect_certificate', side_effect=timeout):
+            self.assert_skipped('openssl', subprocess.TimeoutExpired)
+
+    def test_environment_report_errors_still_propagate(self):
+        self.report.side_effect = OSError('environment report failed')
+        with self.assertRaisesRegex(OSError, 'environment report failed'):
+            self.command('check')
+        self.assertEqual(self.warning.getvalue(), '')
+
+    def test_certificate_status_only_sets_exit_code_for_cert(self):
+        for code in (0, 1, 2):
+            with self.subTest(code=code), patch.object(app, 'check_certificate', return_value=code) as check:
+                self.command('check')
+                check.assert_called_once_with()
+                with self.assertRaises(SystemExit) as result:
+                    self.command('cert')
+                self.assertEqual(result.exception.code, code)
+        self.assertEqual(self.warning.getvalue(), '')
+
+
 class CertificateTests(unittest.TestCase):
     def setUp(self):
         self.stack = contextlib.ExitStack()
