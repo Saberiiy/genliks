@@ -14,14 +14,14 @@ git() {
   if [[ $1 == clone ]]; then
     echo "CLONE ${*: -2}"
     [[ $scenario != offline ]] || return 1
-    command git -c "url.$fixture.insteadOf=https://github.com/Saberiiy/genliks.git" "$@"
-    if [[ $scenario == corrupt ]]; then echo bad >> "$checkout/genliks.sh"; fi
+    command git -c "url.$fixture.insteadOf=https://github.com/Saberiiy/genlinks.git" "$@"
+    if [[ $scenario == corrupt ]]; then echo bad >> "$checkout/genlinks.sh"; fi
   else
     command git "$@"
   fi
 }
 as_root() {
-  [[ $1 == bash && $2 == "$checkout/genliks.sh" && $3 == install && $# == 3 ]] || return 1
+  [[ $1 == bash && $2 == "$checkout/genlinks.sh" && $3 == install && $# == 3 ]] || return 1
   read -r answer
   echo "INSTALL $answer"
   cat "$2"
@@ -48,8 +48,8 @@ class BootstrapTests(unittest.TestCase):
                                         *args], cwd=self.repo, text=True).strip()
 
     def commit(self, label):
-        (self.repo / 'genliks.sh').write_text(f'# {label}\n')
-        self.git('add', 'genliks.sh')
+        (self.repo / 'genlinks.sh').write_text(f'# {label}\n')
+        self.git('add', 'genlinks.sh')
         self.git('commit', '-qm', label)
         return self.git('rev-parse', 'HEAD')
 
@@ -63,7 +63,7 @@ class BootstrapTests(unittest.TestCase):
             os.close(terminal)
             os.close(master)
         first = next(line for line in result.stdout.splitlines() if line.startswith('CLONE '))
-        self.assertEqual(first.split()[1], 'https://github.com/Saberiiy/genliks.git')
+        self.assertEqual(first.split()[1], 'https://github.com/Saberiiy/genlinks.git')
         self.assertFalse(Path(first.split()[2]).exists())
         return result
 
@@ -109,13 +109,13 @@ class ManualDownloadTests(unittest.TestCase):
     def test_download_from_main_replaces_only_after_success(self):
         stub = r'''
 curl() {
-  [[ $2 == https://raw.githubusercontent.com/Saberiiy/genliks/main/genliks.sh && $3 == -o ]] || return 1
+  [[ $2 == https://raw.githubusercontent.com/Saberiiy/genlinks/main/genlinks.sh && $3 == -o ]] || return 1
   printf '%s' "$body" > "$4"
   return "$status"
 }
 '''
         with tempfile.TemporaryDirectory() as directory:
-            script = Path(directory) / 'genliks.sh'
+            script = Path(directory) / 'genlinks.sh'
             script.write_text('# original')
             for body, status in [('# partial', 18), ('', 0), ('if', 0), ('# latest', 0)]:
                 result = subprocess.run(['bash', '-c', stub + MANUAL], cwd=directory, capture_output=True,

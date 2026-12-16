@@ -52,30 +52,27 @@ RELEASES = {
 }
 DEFAULT = 'vless,hysteria2'
 PORTS = {'vless': 443, 'hysteria2': 443, 'ss': 8388, 'trojan': 8443}
-STATE = Path('/var/lib/genliks')
-PRIVATE_STATE = Path('/var/lib/private/genliks')
-ROOT = Path('/opt/genliks')
-UNIT = Path('/etc/systemd/system/genliks.service')
 TCP = Path('/proc/sys/net/ipv4')
 CONGESTION = TCP / 'tcp_congestion_control'
 AVAILABLE = TCP / 'tcp_available_congestion_control'
-BBR_CONF = Path('/etc/sysctl.d/99-genliks-bbr.conf')
-BBR_CONTENT = '# Managed by genliks\nnet.ipv4.tcp_congestion_control = bbr\n'
+BBR_CONF = Path('/etc/sysctl.d/99-genlinks-bbr.conf')
+BBR_CONTENT = '# Managed by genlinks\nnet.ipv4.tcp_congestion_control = bbr\n'
 REBOOT = Path('/run/reboot-required')
+SYSTEMD_RUNTIME = Path('/run/systemd/system')
 CA_BUNDLE = Path('/etc/ssl/certs/ca-certificates.crt')
-SERVICE = """[Unit]
-Description=Genliks sing-box
+SERVICE_TEMPLATE = """[Unit]
+Description={title} sing-box
 Wants=network-online.target
 After=network-online.target
 
 [Service]
 DynamicUser=yes
-User=genliks
-StateDirectory=genliks
+User={name}
+StateDirectory={name}
 StateDirectoryMode=0700
-WorkingDirectory=/var/lib/genliks
-LoadCredential=server.json:/opt/genliks/private/server.json
-ExecStart=/opt/genliks/sing-box --disable-color -c %d/server.json run
+WorkingDirectory=/var/lib/{name}
+LoadCredential=server.json:/opt/{name}/private/server.json
+ExecStart=/opt/{name}/sing-box --disable-color -c %d/server.json run
 Restart=on-failure
 RestartSec=10s
 UMask=0077
@@ -89,6 +86,33 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 [Install]
 WantedBy=multi-user.target
 """
+
+
+class Installation:
+    """All paths and the exact systemd unit for one deployment name."""
+    def __init__(self, name, prefix=Path('/')):
+        self.name = name
+        self.root = prefix / 'opt' / name
+        self.unit = prefix / 'etc/systemd/system' / (name + '.service')
+        self.state = prefix / 'var/lib' / name
+        self.private_state = prefix / 'var/lib/private' / name
+        self.lock = prefix / 'run' / (name + '.lock')
+        self.service = SERVICE_TEMPLATE.format(name=name, title=name.capitalize())
+
+    def present(self):
+        # Count partial installs and dangling symlinks too. Never install over them.
+        return any(os.path.lexists(p) for p in (self.root, self.unit, self.state, self.private_state))
+
+
+CURRENT = Installation('genlinks')
+LEGACY = Installation('genliks')
+
+
+def detect_installation():
+    if LEGACY.present():
+        require(not CURRENT.present(), '同时发现 genlinks 和 genliks 安装痕迹，请先核对两个实例，未执行变更。')
+        return LEGACY
+    return CURRENT
 
 
 def require(ok, msg):
@@ -503,8 +527,9 @@ def report(protocols=None):
     print('TCP 拥塞控制', current or '未知', '· BBR',
           '已启用' if current == 'bbr' else '可用' if 'bbr' in available else '未加载或内核不支持')
     if protocols is not None:
-        if probe('systemctl', 'is-active', UNIT.name) == 'active':
-            print('genliks 服务运行中，正在使用的节点端口会显示为占用。')
+        for inst in (CURRENT, LEGACY):
+            if probe('systemctl', 'is-active', inst.unit.name) == 'active':
+                print(f'{inst.name} 服务运行中，正在使用的节点端口会显示为占用。')
         busy = unavailable_ports(protocols)
         print('端口检查', '、'.join(busy) + ' 已占用或无权绑定' if busy else '所选端口均可绑定')
     if REBOOT.exists():
@@ -552,11 +577,16 @@ def ensure_dependencies(index_updated):
 
 def enable_bbr():
     # Preserve the administrator's qdisc and unrelated sysctls.
+    conf, content = BBR_CONF, BBR_CONTENT
+    old = conf.with_name('99-genliks-bbr.conf')
+    if os.path.lexists(old):
+        require(not os.path.lexists(conf), '同时存在新旧 BBR 配置，请先核对，未修改。')
+        conf, content = old, BBR_CONTENT.replace('genlinks', 'genliks')
     previous = CONGESTION.read_text().strip()
-    managed = os.path.lexists(BBR_CONF)
+    managed = os.path.lexists(conf)
     if managed:
-        require(not BBR_CONF.is_symlink() and BBR_CONF.is_file() and BBR_CONF.read_text() == BBR_CONTENT,
-                f'{BBR_CONF} 已存在且内容不同，拒绝覆盖。')
+        require(not conf.is_symlink() and conf.is_file() and conf.read_text() == content,
+                f'{conf} 已存在且内容不同，拒绝覆盖。')
     if 'bbr' not in AVAILABLE.read_text().split():
         require(probe('modprobe', 'tcp_bbr') is not None and 'bbr' in AVAILABLE.read_text().split(),
                 '当前内核无法加载 tcp_bbr，可能缺少模块或受虚拟化限制。')
@@ -566,19 +596,19 @@ def enable_bbr():
             CONGESTION.write_text('bbr\n')
         require(CONGESTION.read_text().strip() == 'bbr', '内核未接受 BBR 设置。')
         if not managed:
-            with BBR_CONF.open('x') as f:
+            with conf.open('x') as f:
                 created = True
-                f.write(BBR_CONTENT)
+                f.write(content)
                 f.flush()
                 os.fchmod(f.fileno(), 0o644)
                 os.fsync(f.fileno())
     except BaseException:
         if created:
-            BBR_CONF.unlink(missing_ok=True)
+            conf.unlink(missing_ok=True)
         if previous != 'bbr' and read_status(CONGESTION) == 'bbr':
             CONGESTION.write_text(previous + '\n')
         raise
-    print(f'BBR 已启用，原 TCP 算法为 {previous}。开机配置保存在 {BBR_CONF}。')
+    print(f'BBR 已启用，原 TCP 算法为 {previous}。开机配置保存在 {conf}。')
 
 
 def confirm(question, default=False):
@@ -678,10 +708,10 @@ def check_config(root):
                    cwd=private, check=True)
 
 
-def acme_asset(host, extension):
+def acme_asset(inst, host, extension):
     # CertMagic writes the cache as the service user. Never follow links inside it as root.
-    state = STATE.resolve()
-    require(state in (STATE, PRIVATE_STATE) and normalize(host) == host, '证书缓存路径异常。')
+    state = inst.state.resolve()
+    require(state in (inst.state, inst.private_state) and normalize(host) == host, '证书缓存路径异常。')
     flags = os.O_RDONLY | os.O_NOFOLLOW
     with ExitStack() as stack:
         parent = None
@@ -719,12 +749,12 @@ def ari_identifier(details):
     return '.'.join(base64.urlsafe_b64encode(v).decode().rstrip('=') for v in (key, number))
 
 
-def renewal_time(host, cert):
+def renewal_time(inst, host, cert):
     # Optional CertMagic/acmez data. Never attribute a stale schedule to a new leaf.
     if not cert.identifier:
         return None
     try:
-        info = json.loads(acme_asset(host, '.json'))['issuer_data']['renewal_info']
+        info = json.loads(acme_asset(inst, host, '.json'))['issuer_data']['renewal_info']
         if info['_uniqueIdentifier'] != cert.identifier:
             return None
         selected = datetime.fromisoformat(info['_selectedTime'].replace('Z', '+00:00'))
@@ -735,9 +765,9 @@ def renewal_time(host, cert):
     return None
 
 
-def inspect_certificate(host):
+def inspect_certificate(inst, host):
     try:
-        pem = acme_asset(host, '.crt')
+        pem = acme_asset(inst, host, '.crt')
     except FileNotFoundError as exc:
         raise ValueError('未找到当前节点的 ACME 证书缓存。') from exc
     result = subprocess.run(['openssl', 'x509', '-noout', '-dates', '-serial', '-ext',
@@ -770,13 +800,13 @@ def utc(timestamp):
     return time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(timestamp))
 
 
-def certificate_report(host, cert, active):
+def certificate_report(inst, host, cert, active):
     now = time.time()
     remaining = cert.end - now
     minutes = max(0, int(remaining // 60))
     days, minutes = divmod(minutes, 1440)
     hours, minutes = divmod(minutes, 60)
-    plan = renewal_time(host, cert)
+    plan = renewal_time(inst, host, cert)
     print('── 本机 ACME 证书 ·', host, '──')
     print('证书状态', cert.problem or '有效', '· 到期时间', utc(cert.end))
     print('剩余有效期', f'{days} 天 {hours} 小时 {minutes} 分钟')
@@ -789,31 +819,32 @@ def certificate_report(host, cert, active):
     if soon and not cert.problem:
         print('证书临近到期，请留意续期结果。')
     if cert.problem or not active or soon or overdue:
-        print('请核对系统时间、80/TCP 公网可达性及 journalctl -u genliks 的续期日志。')
+        print(f'请核对系统时间、80/TCP 公网可达性及 journalctl -u {inst.name} 的续期日志。')
         return 1 if cert.problem or not active else 2
     return 0
 
 
 def check_certificate():
     require(os.geteuid() == 0, '检查证书需要 root。')
-    require(ROOT.is_dir(), '未发现本脚本的安装目录。')
-    settings, _ = load_managed()
+    inst = detect_installation()
+    require(inst.root.is_dir(), '未发现本脚本的安装目录。')
+    settings, _ = load_managed(inst)
     if not needs_certificate(settings['keys']):
         print('当前协议组合无需申请本机 ACME 证书。')
         return 0
     host = settings['host']
-    active = probe('systemctl', 'is-active', UNIT.name) == 'active'
-    return certificate_report(host, inspect_certificate(host), active)
+    active = probe('systemctl', 'is-active', inst.unit.name) == 'active'
+    return certificate_report(inst, host, inspect_certificate(inst, host), active)
 
 
-def ready(settings):
+def ready(inst, settings):
     host, protocols = settings['host'], settings['keys']
     context = ssl.create_default_context()
     deadline = time.monotonic() + (150 if needs_certificate(protocols) else 10)
     reason = '服务尚未启动'
     while time.monotonic() < deadline:
         try:
-            if control('is-active', '--quiet', UNIT.name, check=False).returncode:
+            if control('is-active', '--quiet', inst.unit.name, check=False).returncode:
                 raise OSError('systemd 服务未运行')
             for p in protocols:
                 if p == 'hysteria2':
@@ -833,20 +864,20 @@ def ready(settings):
                         else:
                             raise OSError(f'{port}/udp 尚未监听')
             if needs_certificate(protocols):
-                cert = inspect_certificate(host)
+                cert = inspect_certificate(inst, host)
                 require(not cert.problem, cert.problem)
                 return cert
             return None
         except (OSError, ValueError) as exc:
             reason = str(exc)
             time.sleep(2)
-    raise RuntimeError(f'本机检查超时（{reason}）。请检查端口、DNS、证书、系统时间和 journalctl -u genliks。')
+    raise RuntimeError(f'本机检查超时（{reason}）。请检查端口、DNS、证书、系统时间和 journalctl -u {inst.name}。')
 
 
-def load_managed():
-    private = ROOT / 'private'
-    require(not ROOT.is_symlink() and not private.is_symlink() and not UNIT.is_symlink()
-            and UNIT.is_file() and UNIT.read_text() == SERVICE, '安装目录或服务与此版本不符，拒绝覆盖。')
+def load_managed(inst):
+    private = inst.root / 'private'
+    require(not inst.root.is_symlink() and not private.is_symlink() and not inst.unit.is_symlink()
+            and inst.unit.is_file() and inst.unit.read_text() == inst.service, '安装目录或服务与此版本不符，拒绝覆盖。')
     settings = json.loads((private / 'settings.json').read_text())
     expected, files = build(settings)
     require(json.loads((private / 'server.json').read_text()) == expected,
@@ -855,14 +886,14 @@ def load_managed():
 
 
 def create_installation(args):
-    require(not any(os.path.lexists(path) for path in
-                    (ROOT, UNIT, STATE, PRIVATE_STATE)),
-            '发现同名文件或状态目录，停止安装。')
-    require(control('show', '--property=LoadState', '--value', UNIT.name, check=False).stdout.strip()
-            == 'not-found', '服务名称已被使用或无法访问 systemd。')
+    inst = CURRENT
+    for candidate in (CURRENT, LEGACY):
+        require(not candidate.present(), f'发现 {candidate.name} 文件或状态目录，停止安装。')
+        require(control('show', '--property=LoadState', '--value', candidate.unit.name).stdout.strip()
+                == 'not-found', f'{candidate.unit.name} 已被使用或无法访问 systemd。')
     for lookup in (pwd.getpwnam, grp.getgrnam):
         try:
-            lookup('genliks')
+            lookup(inst.name)
         except KeyError:
             continue
         raise ValueError('系统已有同名用户或组，停止安装。')
@@ -884,40 +915,40 @@ def create_installation(args):
     # Ports may have been taken while the user reviewed the installation.
     busy = unavailable_ports(args.protocols)
     require(not busy, '安装前端口状态已改变，请检查占用：' + '、'.join(busy))
-    if not ROOT.parent.exists():
-        ROOT.parent.mkdir()
-        ROOT.parent.chmod(0o755)
-    with tempfile.TemporaryDirectory(dir=ROOT.parent) as temp:
+    if not inst.root.parent.exists():
+        inst.root.parent.mkdir()
+        inst.root.parent.chmod(0o755)
+    with tempfile.TemporaryDirectory(dir=inst.root.parent) as temp:
         root = Path(temp) / 'bundle'
         root.mkdir()
         stage(root / 'private', new_settings(args.host, args.protocols, args.reality_server))
         binary(root / 'sing-box', args.archive)
         check_config(root)
         root.chmod(0o755)
-        with UNIT.open('x') as file:
+        with inst.unit.open('x') as file:
             try:
-                file.write(SERVICE)
+                file.write(inst.service)
                 file.flush()
                 os.fchmod(file.fileno(), 0o644)
-                root.rename(ROOT)
+                root.rename(inst.root)
             except BaseException:
-                UNIT.unlink()
+                inst.unit.unlink()
                 raise
     return True
 
 
-def verify_removal():
+def verify_removal(inst):
     """Accept the exact original unit from either generation, without executing its binary."""
-    private = ROOT / 'private'
-    require(ROOT.resolve() == ROOT and ROOT.is_dir() and UNIT.resolve() == UNIT and UNIT.is_file()
-            and UNIT.read_text() == SERVICE, '服务文件或安装路径不属于本脚本，拒绝删除。')
-    require(control('show', '--property=FragmentPath', '--value', UNIT.name).stdout.strip() == str(UNIT),
+    private = inst.root / 'private'
+    require(inst.root.resolve() == inst.root and inst.root.is_dir() and inst.unit.resolve() == inst.unit and inst.unit.is_file()
+            and inst.unit.read_text() == inst.service, '服务文件或安装路径不属于本脚本，拒绝删除。')
+    require(control('show', '--property=FragmentPath', '--value', inst.unit.name).stdout.strip() == str(inst.unit),
             'systemd 加载的服务路径不同，拒绝删除。')
-    require(not control('show', '--property=DropInPaths', '--value', UNIT.name).stdout.strip(),
+    require(not control('show', '--property=DropInPaths', '--value', inst.unit.name).stdout.strip(),
             '检测到额外的 systemd 服务配置，拒绝删除。')
-    require(not private.is_symlink() and private.is_dir() and not (ROOT / 'sing-box').is_symlink()
-            and (ROOT / 'sing-box').is_file(), '安装目录结构与预期不符。')
-    for directory, allowed in [(ROOT, {'sing-box', 'private'}),
+    require(not private.is_symlink() and private.is_dir() and not (inst.root / 'sing-box').is_symlink()
+            and (inst.root / 'sing-box').is_file(), '安装目录结构与预期不符。')
+    for directory, allowed in [(inst.root, {'sing-box', 'private'}),
                                (private, {'server.json', 'settings.json', 'clients'}),
                                (private / 'clients', {'links.txt', 'subscription.b64', 'mihomo.yaml'})]:
         if directory.exists():
@@ -928,10 +959,10 @@ def verify_removal():
     require(settings.get('version') == VERSION and settings.get('schema', 1) in (1, 2)
             and isinstance(settings.get('keys'), dict) and settings['keys']
             and (private / 'server.json').is_file(), '无法确认节点归属，拒绝删除。')
-    if STATE.is_symlink():
-        require(STATE.resolve() == PRIVATE_STATE, '证书状态目录链接异常，拒绝删除。')
-    for state in (STATE, PRIVATE_STATE):
-        if state.is_symlink() and state == STATE:
+    if inst.state.is_symlink():
+        require(inst.state.resolve() == inst.private_state, '证书状态目录链接异常，拒绝删除。')
+    for state in (inst.state, inst.private_state):
+        if state.is_symlink() and state == inst.state:
             continue
         require(state.resolve() == state and (not state.exists() or
                 (state.is_dir() and all(item.name == 'acme' and not item.is_symlink()
@@ -939,18 +970,18 @@ def verify_removal():
                 '状态目录含其他数据或链接，拒绝删除。')
     for line in Path('/proc/self/mountinfo').read_text().splitlines():
         mount = Path(line.split()[4])
-        require(not any(mount == p or p in mount.parents for p in (ROOT, STATE, PRIVATE_STATE, UNIT)),
+        require(not any(mount == p or p in mount.parents for p in (inst.root, inst.state, inst.private_state, inst.unit)),
                 '发现独立挂载点，拒绝删除。')
     return len(settings['keys'])
 
 
-def uninstall(dry_run):
-    if not any(os.path.lexists(p) for p in (ROOT, UNIT, STATE, PRIVATE_STATE)):
+def uninstall(inst, dry_run):
+    if not inst.present():
         print('未发现本脚本安装的节点，无需卸载。')
         return
-    count = verify_removal()
-    print(f'将停止并禁用 {UNIT.name}，永久删除该实例全部 {count} 个节点、密钥、客户端文件和证书状态。')
-    print('删除范围', ROOT, UNIT, STATE, PRIVATE_STATE)
+    count = verify_removal(inst)
+    print(f'将停止并禁用 {inst.unit.name}，永久删除该实例全部 {count} 个节点、密钥、客户端文件和证书状态。')
+    print('删除范围', inst.root, inst.unit, inst.state, inst.private_state)
     print('保留安装脚本、系统软件包、BBR、SSH、防火墙及其他服务。')
     if dry_run:
         print('仅预览，未执行卸载。')
@@ -959,40 +990,48 @@ def uninstall(dry_run):
     if input('旧链接将全部失效。输入 DELETE 确认，其他输入取消 > ').strip() != 'DELETE':
         print('已取消，原节点未变更。')
         return
-    verify_removal()
-    control('disable', '--now', UNIT.name)
-    require(control('show', '--property=ActiveState', '--value', UNIT.name).stdout.strip()
+    verify_removal(inst)
+    control('disable', '--now', inst.unit.name)
+    require(control('show', '--property=ActiveState', '--value', inst.unit.name).stdout.strip()
             in ('inactive', 'failed'), '无法确认服务已停止，保留文件。')
     # DynamicUser normally creates a public symlink and a private state directory.
-    if STATE.is_symlink():
-        STATE.unlink()
-    for path in (STATE, PRIVATE_STATE, ROOT):
+    if inst.state.is_symlink():
+        inst.state.unlink()
+    for path in (inst.state, inst.private_state, inst.root):
         if path.exists():
             shutil.rmtree(path)
-    UNIT.unlink()
+    inst.unit.unlink()
     control('daemon-reload')
-    print('本机 genliks 节点已全部卸载。重新安装将生成全新的凭据。')
+    print(f'本机 {inst.name} 节点已全部卸载。重新安装将生成全新的凭据。')
 
 
 def manage(args):
-    require(os.geteuid() == 0 and Path('/run/systemd/system').is_dir(), '此操作需要 systemd 和 root。')
+    require(os.geteuid() == 0 and SYSTEMD_RUNTIME.is_dir(), '此操作需要 systemd 和 root。')
     require(platform.machine() in RELEASES, '仅支持 x86_64 / aarch64。')
     require(int(control('--version').stdout.split()[1]) >= 249, '需要 systemd 249 或更高版本。')
-    with open('/run/genliks.lock', 'a') as lock:
+    with ExitStack() as stack:
+        lock = stack.enter_context(CURRENT.lock.open('a'))
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Serialize with older management scripts when an old deployment or lock exists.
+        if LEGACY.present() or os.path.lexists(LEGACY.lock):
+            old_lock = stack.enter_context(LEGACY.lock.open('a'))
+            fcntl.flock(old_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        inst = detect_installation()
+        if inst is LEGACY:
+            print(f'检测到原有 {inst.unit.name}，沿用 {inst.root}，不迁移或重建节点。')
         if args.action == 'uninstall':
-            uninstall(args.dry_run)
+            uninstall(inst, args.dry_run)
             return
         if args.action == 'prepare':
             prepare(args)
             return
         if args.action == 'install':
-            if not os.path.lexists(ROOT):
+            if not inst.present():
                 if not create_installation(args):
                     return
             else:
                 require(not (args.bbr or args.update), '已有安装，请使用 prepare 单独更新系统或设置 BBR。')
-        settings, files = load_managed()
+        settings, files = load_managed(inst)
         if args.action == 'install':
             protocols = selection(args.protocols) if isinstance(args.protocols, str) else args.protocols
             require((args.host is None or settings['host'] == args.host)
@@ -1002,32 +1041,32 @@ def manage(args):
                     '参数和已有安装不同，已保留原配置及密钥。全新安装请先使用 uninstall。')
             if args.host is None:
                 print('已检测到已有安装，复用原配置和密钥。节点地址', settings['host'])
-        check_config(ROOT)
+        check_config(inst.root)
         if args.action == 'install':
             control('daemon-reload')
-            active = control('is-active', '--quiet', UNIT.name, check=False).returncode == 0
+            active = control('is-active', '--quiet', inst.unit.name, check=False).returncode == 0
             try:
                 if not active:
-                    control('start', UNIT.name)
+                    control('start', inst.unit.name)
                 if needs_certificate(settings['keys']):
                     print('等待本机监听和证书，首次签发最长等待 150 秒。', flush=True)
-                cert = ready(settings)
-                control('enable', UNIT.name)
+                cert = ready(inst, settings)
+                control('enable', inst.unit.name)
             except BaseException:
                 if not active:
-                    control('stop', UNIT.name, check=False)
+                    control('stop', inst.unit.name, check=False)
                 print('保留已有凭据及证书状态。排查后可用相同参数重试。', file=sys.stderr)
                 raise
         else:
-            cert = ready(settings)
+            cert = ready(inst, settings)
         if cert is not None:
-            certificate_report(settings['host'], cert, active=True)
-        export_files(ROOT / 'private', files)
+            certificate_report(inst, settings['host'], cert, active=True)
+        export_files(inst.root / 'private', files)
         print('本机检查完成。仍需从外部网络逐项验证防火墙、UDP 和实际客户端。')
 
 
 def main():
-    parser = argparse.ArgumentParser(prog='bash genliks.sh', description='只管理本脚本创建的实例。')
+    parser = argparse.ArgumentParser(prog='bash genlinks.sh', description='只管理本脚本创建的实例。')
     sub = parser.add_subparsers(dest='action', required=True)
     commands = {'check': '只读检查环境、端口及已安装节点的证书', 'prepare': '检查环境，按需更新系统或启用 BBR，不更改节点',
                 'render': '离线输出到新目录', 'install': '部署到全新 systemd VPS'}
@@ -1059,7 +1098,7 @@ def main():
         show_ports(args.protocols, check=True)
     if args.action == 'check':
         report(args.protocols)
-        if os.geteuid() == 0 and ROOT.is_dir():
+        if os.geteuid() == 0 and (CURRENT.present() or LEGACY.present()):
             try:
                 check_certificate()
             except (json.JSONDecodeError, KeyError, TypeError, AttributeError):

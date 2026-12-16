@@ -9,9 +9,9 @@ import types
 import unittest
 from unittest.mock import patch
 
-SCRIPT = Path(__file__).resolve().parents[1] / 'genliks.sh'
+SCRIPT = Path(__file__).resolve().parents[1] / 'genlinks.sh'
 source = SCRIPT.read_text().split("<<'PYTHON'\n", 1)[1].rsplit('\nPYTHON', 1)[0]
-app = types.ModuleType('genliks')
+app = types.ModuleType('genlinks')
 exec(compile(source, str(SCRIPT), 'exec'), app.__dict__)
 
 
@@ -84,21 +84,22 @@ class UninstallTests(unittest.TestCase):
         self.base = Path(self.stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         self.stack.enter_context(patch.object(app.sys.stdin, 'isatty', return_value=True))
-        for name in ('ROOT', 'UNIT', 'STATE', 'PRIVATE_STATE', 'BBR_CONF'):
-            self.stack.enter_context(patch.object(app, name, self.base / name))
+        self.inst = app.Installation('genliks', self.base)
+        self.inst.unit.parent.mkdir(parents=True)
+        self.stack.enter_context(patch.object(app, 'BBR_CONF', self.base / 'BBR_CONF'))
         self.control = self.stack.enter_context(patch.object(app, 'control', side_effect=self.systemd))
         self.ask = self.stack.enter_context(patch('builtins.input', return_value='DELETE'))
-        self.private = app.ROOT / 'private'
+        self.private = self.inst.root / 'private'
         (self.private / 'clients').mkdir(parents=True)
         (self.private / 'clients/links.txt').write_text('sample')
         (self.private / 'server.json').write_text('{}')
         (self.private / 'settings.json').write_text(json.dumps({
             'version': app.VERSION, 'host': 'node.example', 'keys': {'vmess': 'old-id'}}))
-        (app.ROOT / 'sing-box').touch()
-        app.UNIT.write_text(app.SERVICE)
+        (self.inst.root / 'sing-box').touch()
+        self.inst.unit.write_text(self.inst.service)
         app.BBR_CONF.write_text('preserve')
-        (app.PRIVATE_STATE / 'acme').mkdir(parents=True)
-        app.STATE.symlink_to(app.PRIVATE_STATE, target_is_directory=True)
+        (self.inst.private_state / 'acme').mkdir(parents=True)
+        self.inst.state.symlink_to(self.inst.private_state, target_is_directory=True)
         self.external = self.base / 'another-service'
         self.external.mkdir()
         (self.external / 'keep').touch()
@@ -106,29 +107,29 @@ class UninstallTests(unittest.TestCase):
     def systemd(self, *args):
         result = ''
         if args[0] == 'show':
-            result = {'--property=FragmentPath': str(app.UNIT),
+            result = {'--property=FragmentPath': str(self.inst.unit),
                       '--property=DropInPaths': '', '--property=ActiveState': 'inactive'}[args[1]]
         return subprocess.CompletedProcess(args, 0, result + '\n')
 
     def test_old_installation_cleanup_and_rerun(self):
-        app.uninstall(False)
-        self.control.assert_any_call('disable', '--now', app.UNIT.name)
+        app.uninstall(self.inst, False)
+        self.control.assert_any_call('disable', '--now', self.inst.unit.name)
         self.control.assert_any_call('daemon-reload')
-        for path in (app.ROOT, app.UNIT, app.STATE, app.PRIVATE_STATE):
+        for path in (self.inst.root, self.inst.unit, self.inst.state, self.inst.private_state):
             self.assertFalse(app.os.path.lexists(path))
         self.assertEqual(app.BBR_CONF.read_text(), 'preserve')
         self.assertTrue((self.external / 'keep').exists())
-        app.uninstall(False)
+        app.uninstall(self.inst, False)
         self.ask.assert_called_once()
 
     def test_dry_run_cancel_and_no_terminal(self):
-        app.uninstall(True)
+        app.uninstall(self.inst, True)
         self.ask.assert_not_called()
         self.ask.return_value = 'yes'
-        app.uninstall(False)
+        app.uninstall(self.inst, False)
         with patch.object(app.sys.stdin, 'isatty', return_value=False), self.assertRaises(ValueError):
-            app.uninstall(False)
-        self.assertTrue(app.ROOT.exists())
+            app.uninstall(self.inst, False)
+        self.assertTrue(self.inst.root.exists())
         self.assertTrue(all(c.args[0] == 'show' for c in self.control.call_args_list))
 
     def test_stop_failure_keeps_files(self):
@@ -138,29 +139,29 @@ class UninstallTests(unittest.TestCase):
             return self.systemd(*args)
         self.control.side_effect = fail
         with self.assertRaises(subprocess.CalledProcessError):
-            app.uninstall(False)
-        self.assertTrue(app.ROOT.exists() and app.STATE.exists() and app.UNIT.exists())
+            app.uninstall(self.inst, False)
+        self.assertTrue(self.inst.root.exists() and self.inst.state.exists() and self.inst.unit.exists())
 
     def test_foreign_unit_or_data_are_never_removed(self):
-        app.UNIT.write_text('different unit')
+        self.inst.unit.write_text('different unit')
         with self.assertRaises(ValueError):
-            app.uninstall(False)
-        app.UNIT.write_text(app.SERVICE)
+            app.uninstall(self.inst, False)
+        self.inst.unit.write_text(self.inst.service)
         (self.private / 'not-ours').touch()
         with self.assertRaises(ValueError):
-            app.uninstall(False)
+            app.uninstall(self.inst, False)
         self.ask.assert_not_called()
 
     def test_rejects_redirected_state_or_client_directory(self):
-        app.STATE.unlink()
-        app.STATE.symlink_to(self.external)
+        self.inst.state.unlink()
+        self.inst.state.symlink_to(self.external)
         with self.assertRaises(ValueError):
-            app.uninstall(False)
-        app.STATE.unlink()
+            app.uninstall(self.inst, False)
+        self.inst.state.unlink()
         (self.private / 'clients').rename(self.base / 'old')
         (self.private / 'clients').symlink_to(self.external)
         with self.assertRaises(ValueError):
-            app.uninstall(False)
+            app.uninstall(self.inst, False)
         self.assertTrue((self.external / 'keep').exists())
         self.ask.assert_not_called()
 

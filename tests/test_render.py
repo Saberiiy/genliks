@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import uuid
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / 'genliks.sh'
+SCRIPT = Path(__file__).resolve().parents[1] / 'genlinks.sh'
 TYPES = ('vless', 'hysteria2', 'ss', 'trojan')
 TARGET = 'site.example'
 DOMAIN = 'test.example'
