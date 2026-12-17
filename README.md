@@ -180,6 +180,9 @@ sudo bash ./genlinks.sh cert
 重启后用 `cat /proc/sys/net/ipv4/tcp_congestion_control` 确认输出为 `bbr`。若被其他系统策略覆盖，请检查本机 sysctl 配置。要恢复原设置，请先确认上述文件由本脚本创建，再将其移出 `/etc/sysctl.d/`，并用 `sudo sysctl -w net.ipv4.tcp_congestion_control=原算法` 恢复启用前记录的算法。
 
 ## 取回和导入配置
+```
+scp -P 端口号 用户名@服务器IP:远程文件路径 本地保存路径
+```
 
 **在自己的电脑上新开一个终端窗口执行下载命令。** 已登录 VPS 的 SSH 窗口可以保留。下面用 `scp` 通过 SSH 把整个 `clients` 文件夹复制到电脑的“下载”目录。重复下载会覆盖同名文件，保存多台 VPS 的配置时请先给已有的 `clients` 文件夹改名。
 
